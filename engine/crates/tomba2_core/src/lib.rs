@@ -11,4 +11,6 @@ pub mod camera;
 pub mod fixed;
 pub mod player;
 pub mod scld;
+pub mod script_vm;
 pub mod state;
+pub mod world_actors;

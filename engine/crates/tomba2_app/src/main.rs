@@ -1,6 +1,7 @@
 mod manifest;
 mod player;
 mod schedule;
+mod world_actors;
 mod world_viewer;
 
 use bevy::prelude::*;
@@ -8,6 +9,7 @@ use manifest::AssetManifest;
 use player::TombaPlayerPlugin;
 use schedule::TombaRuntimePlugin;
 use std::path::PathBuf;
+use world_actors::WorldActorsPlugin;
 use world_viewer::WorldViewerPlugin;
 
 fn resolve_assets_root() -> PathBuf {
@@ -31,6 +33,11 @@ fn main() {
             ..default()
         }))
         .insert_resource(manifest)
-        .add_plugins((TombaRuntimePlugin, WorldViewerPlugin, TombaPlayerPlugin))
+        .add_plugins((
+            TombaRuntimePlugin,
+            WorldViewerPlugin,
+            TombaPlayerPlugin,
+            WorldActorsPlugin,
+        ))
         .run();
 }

@@ -3,7 +3,8 @@
 
 use crate::manifest::AssetManifest;
 use crate::player::{CameraMode, GameCameraRes, TombaPlayerRes};
-use crate::schedule::ScratchpadRes;
+use crate::schedule::{GameStateRes, ScratchpadRes};
+use crate::world_actors::{ActorHitboxGizmosEnabled, WorldActorsRes};
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::prelude::*;
 use tomba2_core::area_cameras::area_display_name;
@@ -376,24 +377,28 @@ fn draw_scld_gizmos(active: Res<ActiveAreaState>, mut gizmos: Gizmos) {
 
 fn update_hud_text(
     active: Res<ActiveAreaState>,
+    game: Res<GameStateRes>,
     scratch: Res<ScratchpadRes>,
     player: Res<TombaPlayerRes>,
     game_cam: Res<GameCameraRes>,
     cam_mode: Res<CameraMode>,
+    world_actors: Res<WorldActorsRes>,
+    hitboxes: Res<ActorHitboxGizmosEnabled>,
     mut q: Query<&mut Text, With<HudText>>,
 ) {
     if let Ok(mut text) = q.get_single_mut() {
         let planes = active.scld.as_ref().map(|s| s.plane_count).unwrap_or(0);
         let t = &player.0;
         let c = &game_cam.0;
+        let (opened_chests, total_chests) = world_actors.0.chest_stats();
         let cam_label = match *cam_mode {
             CameraMode::GameCamera => "GAME 1:1",
             CameraMode::DebugFly => "FREE FLY",
         };
         **text = format!(
             "Tomba! 2 Bevy | {} [{}] (planos: {}) | Plano #{} | Pos: ({}, {}, {}) | Spd: {} vy={} | St: {}/{}/{} | Clip: 0x{:02X}\n\
-             Cam: {} | Zona: {} | Dist: {} | Elev: {} | Bias: {} | UpMode: {} | Tick: {}\n\
-             A/D: correr | W/S: cruce 2.5D | Espacio/Z: saltar | Shift: dash | C: camara | V: mirar arriba | G: SCLD [{}] | [/]: area",
+             Cam: {} | Zona: {} | Dist: {} | Elev: {} | Actores: {} | Cofres: {}/{} | AP: {} | Tick: {}\n\
+             A/D: correr | W/S: cruce | Espacio/Z: saltar | Shift: dash | E: interactuar | C: cam | V: arriba | G: SCLD [{}] | H: hitboxes [{}] | [/]: area",
             area_display_name(c.area_id),
             active.chunk_label,
             planes,
@@ -411,10 +416,13 @@ fn update_hud_text(
             c.area_substate,
             -c.orbit_dist,
             c.elev_offset,
-            c.look_angle_bias,
-            c.camera_up_mode,
+            world_actors.0.visible_count(),
+            opened_chests,
+            total_chests,
+            game.0.ap,
             scratch.0.tick_counter,
             active.overlay_mode.label(),
+            if hitboxes.0 { "ON" } else { "OFF" },
         );
     }
 }

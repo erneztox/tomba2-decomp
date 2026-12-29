@@ -395,34 +395,38 @@ fn update_hud_text(
             CameraMode::GameCamera => "GAME 1:1",
             CameraMode::DebugFly => "FREE FLY",
         };
+        let charge_tag = if t.attack_charged { " [CARGADA]" } else { "" };
+        let hearts_full = t.extra.current_health / 2;
+        let hearts_half = t.extra.current_health % 2;
         **text = format!(
-            "Tomba! 2 Bevy | {} [{}] (planos: {}) | Plano #{} | Pos: ({}, {}, {}) | Spd: {} vy={} | St: {}/{}/{} | Clip: 0x{:02X}\n\
-             Cam: {} | Zona: {} | Dist: {} | Elev: {} | Actores: {} | Cofres: {}/{} | AP: {} | Tick: {}\n\
-             A/D: correr | W/S: cruce | Espacio/Z: saltar | Shift: dash | E: interactuar | C: cam | V: arriba | G: SCLD [{}] | H: hitboxes [{}] | [/]: area",
+            "Tomba! 2 Bevy | {} [{}] (planos: {}) | Plano #{} | Estado: {} ({}/{}) | Clip: 0x{:02X} | HP: {}.{} / {}\n\
+             Arma: {}{} | Traje: {} | Pantalones: T{} | Cam: {} (Z{}) | Actores: {} | Cofres: {}/{} | AP: {}\n\
+             A/D: correr | W/S: cruce/trepar | Espacio/Z: saltar/planear | Shift: dash | J/X/Click: atacar(cargar) | K/F: agarrar/lanzar | E: usar | R: poder\n\
+             1/2: arma | 3: traje | 4: pant | C: cam | V: arriba | G: SCLD [{}] | H: hitboxes [{}] | [/]: area | Tick: {}",
             area_display_name(c.area_id),
             active.chunk_label,
             planes,
             t.actor.scld_plane,
-            t.actor.pos_x.int_part(),
-            t.actor.pos_y.int_part(),
-            t.actor.pos_z.int_part(),
-            t.speed,
-            t.dir_y,
+            t.action_state_label(),
             t.action_state,
             t.sub_state,
-            t.air_state,
             t.anim.clip_id,
+            hearts_full,
+            hearts_half * 5,
+            t.max_health / 2,
+            t.equipped_weapon.display_name(),
+            charge_tag,
+            t.equipped_clothes.display_name(),
+            t.extra.equipped_pants,
             cam_label,
             c.area_substate,
-            -c.orbit_dist,
-            c.elev_offset,
             world_actors.0.visible_count(),
             opened_chests,
             total_chests,
             game.0.ap,
-            scratch.0.tick_counter,
             active.overlay_mode.label(),
             if hitboxes.0 { "ON" } else { "OFF" },
+            scratch.0.tick_counter,
         );
     }
 }

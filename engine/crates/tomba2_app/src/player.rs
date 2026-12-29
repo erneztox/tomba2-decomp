@@ -29,8 +29,12 @@ pub enum CameraMode {
 }
 
 #[derive(Resource, Default)]
-struct PendingJumpInput {
-    pressed: bool,
+pub struct PendingActionInputs {
+    pub jump: bool,
+    pub attack: bool,
+    pub grab: bool,
+    pub grab_for_actors: bool,
+    pub special: bool,
 }
 
 /// Cached Bevy entity IDs for `bone_0`..`bone_16` inside `TombaVisualRoot`.
@@ -51,7 +55,7 @@ impl Plugin for TombaPlayerPlugin {
             .init_resource::<GameCameraRes>()
             .init_resource::<TombaAnimBankRes>()
             .init_resource::<CameraMode>()
-            .init_resource::<PendingJumpInput>()
+            .init_resource::<PendingActionInputs>()
             .init_resource::<TombaSkeletonEntities>()
             .add_systems(Startup, setup_tomba_player.after(crate::world_viewer::setup_world))
             .add_systems(
@@ -69,6 +73,7 @@ impl Plugin for TombaPlayerPlugin {
                     bind_tomba_skeleton_entities,
                     sync_tomba_visual_transform,
                     sync_tomba_skeletal_bones,
+                    draw_weapon_and_suit_effects,
                     sync_game_camera_transform,
                 )
                     .chain(),
@@ -128,13 +133,48 @@ fn setup_tomba_player(
 
 fn capture_player_controls(
     keys: Res<ButtonInput<KeyCode>>,
-    mut pending_jump: ResMut<PendingJumpInput>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    mut pending: ResMut<PendingActionInputs>,
     mut cam_mode: ResMut<CameraMode>,
+    mut player: ResMut<TombaPlayerRes>,
     mut game_cam: ResMut<GameCameraRes>,
     mut cam_q: Query<(&Transform, &mut DebugFlyCamera)>,
 ) {
-    if keys.just_pressed(KeyCode::Space) || keys.just_pressed(KeyCode::KeyZ) {
-        pending_jump.pressed = true;
+    if *cam_mode == CameraMode::GameCamera {
+        if keys.just_pressed(KeyCode::Space) || keys.just_pressed(KeyCode::KeyZ) {
+            pending.jump = true;
+        }
+        if keys.just_pressed(KeyCode::KeyJ)
+            || keys.just_pressed(KeyCode::KeyX)
+            || mouse.just_pressed(MouseButton::Left)
+        {
+            pending.attack = true;
+        }
+        if keys.just_pressed(KeyCode::KeyK) || keys.just_pressed(KeyCode::KeyF) {
+            pending.grab = true;
+            pending.grab_for_actors = true;
+        }
+        if keys.just_pressed(KeyCode::KeyR) {
+            pending.special = true;
+        }
+    }
+
+    // Live equipment hotkeys: 1/2 = weapon, 3 = suit/clothes, 4 = pants tier (0..3)
+    if keys.just_pressed(KeyCode::Digit1) {
+        let w = player.0.equipped_weapon.prev();
+        player.0.set_weapon(w);
+    }
+    if keys.just_pressed(KeyCode::Digit2) {
+        let w = player.0.equipped_weapon.next();
+        player.0.set_weapon(w);
+    }
+    if keys.just_pressed(KeyCode::Digit3) {
+        let c = player.0.equipped_clothes.next();
+        player.0.set_clothes(c);
+    }
+    if keys.just_pressed(KeyCode::Digit4) {
+        let next_tier = (player.0.extra.equipped_pants + 1) % 4;
+        player.0.set_pants(next_tier);
     }
 
     if keys.just_pressed(KeyCode::KeyC) {
@@ -151,7 +191,6 @@ fn capture_player_controls(
         };
     }
 
-    // Optional `src_CameraUp` toggle (V key cycles Normal -> Look Up -> High)
     if keys.just_pressed(KeyCode::KeyV) {
         game_cam.0.camera_up_mode = (game_cam.0.camera_up_mode + 1) % 3;
     }
@@ -183,16 +222,20 @@ fn handle_area_respawn(
 /// Step 1 (`TombaSet::Player` — `MAIN 0x80058918`): deterministic 30 Hz player simulation.
 fn step_tomba_player(
     keys: Res<ButtonInput<KeyCode>>,
+    mouse: Res<ButtonInput<MouseButton>>,
     cam_mode: Res<CameraMode>,
     active: Res<ActiveAreaState>,
     bank_res: Res<TombaAnimBankRes>,
     game_cam: Res<GameCameraRes>,
-    mut pending_jump: ResMut<PendingJumpInput>,
+    mut pending: ResMut<PendingActionInputs>,
     mut solver: ResMut<ScldSolverRes>,
     mut player: ResMut<TombaPlayerRes>,
     mut scratch: ResMut<ScratchpadRes>,
 ) {
-    let jump_just_pressed = std::mem::take(&mut pending_jump.pressed);
+    let jump_just_pressed = std::mem::take(&mut pending.jump);
+    let attack_just_pressed = std::mem::take(&mut pending.attack);
+    let grab_just_pressed = std::mem::take(&mut pending.grab);
+    let special_just_pressed = std::mem::take(&mut pending.special);
 
     let Some(scld) = &active.scld else {
         return;
@@ -211,12 +254,19 @@ fn step_tomba_player(
         } else {
             -raw_x
         };
+        let attack_held = keys.pressed(KeyCode::KeyJ)
+            || keys.pressed(KeyCode::KeyX)
+            || mouse.pressed(MouseButton::Left);
         PlayerInput {
             move_x,
             move_y: (up as i8) - (down as i8),
             jump_held: keys.pressed(KeyCode::Space) || keys.pressed(KeyCode::KeyZ),
             jump_just_pressed,
             dash_held: keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight),
+            attack_held,
+            attack_just_pressed,
+            grab_just_pressed,
+            special_just_pressed,
         }
     } else {
         PlayerInput::default()
@@ -287,13 +337,13 @@ fn bind_tomba_skeleton_entities(
     }
 }
 
-/// Smoothly interpolates Tomba's 3D world Transform at monitor refresh rate (60/144+ Hz).
+/// Smoothly interpolates Tomba's 3D world Transform & invulnerability blink at monitor refresh rate.
 fn sync_tomba_visual_transform(
     fixed_time: Res<Time<Fixed>>,
     player: Res<TombaPlayerRes>,
-    mut q: Query<&mut Transform, With<TombaVisualRoot>>,
+    mut q: Query<(&mut Transform, &mut Visibility), With<TombaVisualRoot>>,
 ) {
-    let Ok(mut tf) = q.get_single_mut() else {
+    let Ok((mut tf, mut vis)) = q.get_single_mut() else {
         return;
     };
     let alpha = fixed_time.overstep_fraction();
@@ -302,6 +352,75 @@ fn sync_tomba_visual_transform(
 
     let (bevy_yaw, bevy_pitch) = player.0.interpolated_bevy_yaw_pitch(alpha);
     tf.rotation = Quat::from_rotation_y(bevy_yaw) * Quat::from_rotation_x(bevy_pitch);
+    *vis = if player.0.is_blink_hidden() {
+        Visibility::Hidden
+    } else {
+        Visibility::Inherited
+    };
+}
+
+/// Renders active weapon swings, grapple/blackjack chains, boomerangs, charge aura,
+/// rope swing tethers, and Evil Pig Robe shockwaves cleanly in 3D world space.
+fn draw_weapon_and_suit_effects(
+    fixed_time: Res<Time<Fixed>>,
+    player: Res<TombaPlayerRes>,
+    mut gizmos: Gizmos,
+) {
+    use tomba2_core::weapons::WeaponKind;
+
+    let alpha = fixed_time.overstep_fraction();
+    let t = &player.0;
+    let tg = t.interpolated_game_pos(alpha);
+    let tomba_pos = Vec3::from(game_to_bevy_xyz(tg[0], tg[1], tg[2]));
+
+    if t.attack_charged {
+        gizmos.sphere(Isometry3d::from_translation(tomba_pos), 0.85, Color::srgb(1.0, 0.88, 0.2));
+    }
+
+    if t.evil_pig_power_active {
+        let r = 1.5 + ((25 - t.timer_40.clamp(0, 25)) as f32) * 0.22;
+        gizmos.sphere(Isometry3d::from_translation(tomba_pos), r, Color::srgb(0.85, 0.2, 1.0));
+    }
+
+    if t.action_state == 25 {
+        let a = t.climb_anchor_pos;
+        let anchor = Vec3::from(game_to_bevy_xyz(a[0] as f32, a[1] as f32, a[2] as f32));
+        gizmos.line(anchor, tomba_pos + Vec3::Y * 0.5, Color::srgb(0.95, 0.8, 0.35));
+        gizmos.sphere(Isometry3d::from_translation(anchor), 0.22, Color::srgb(1.0, 0.7, 0.1));
+    }
+
+    for proj in &t.active_projectiles {
+        let pg = proj.interpolated_game_pos(alpha);
+        let p = Vec3::from(game_to_bevy_xyz(pg[0], pg[1], pg[2]));
+        let o = Vec3::from(game_to_bevy_xyz(proj.origin[0], proj.origin[1], proj.origin[2]));
+        let rad = (proj.radius as f32 / GLTF_UNIT_SCALE).max(0.25);
+
+        let color = match proj.weapon {
+            WeaponKind::Blackjack => {
+                if proj.charged {
+                    Color::srgb(1.0, 0.85, 0.15)
+                } else {
+                    Color::srgb(0.85, 0.85, 0.92)
+                }
+            }
+            WeaponKind::Grapple => Color::srgb(0.95, 0.75, 0.2),
+            WeaponKind::SteelGrapple => Color::srgb(0.75, 0.9, 1.0),
+            WeaponKind::Boomerang => Color::srgb(1.0, 0.65, 0.15),
+            WeaponKind::IceBoomerang => Color::srgb(0.3, 0.92, 1.0),
+            WeaponKind::FireBoomerang => Color::srgb(1.0, 0.25, 0.1),
+            WeaponKind::Hammer | WeaponKind::DokaHammer => Color::srgb(0.9, 0.55, 0.25),
+            WeaponKind::TorchHammer => Color::srgb(1.0, 0.4, 0.1),
+            WeaponKind::PigBagWeapon => Color::srgb(0.9, 0.25, 0.95),
+        };
+
+        if matches!(
+            proj.weapon,
+            WeaponKind::Blackjack | WeaponKind::Grapple | WeaponKind::SteelGrapple
+        ) {
+            gizmos.line(o, p, color);
+        }
+        gizmos.sphere(Isometry3d::from_translation(p), rad * 0.55, color);
+    }
 }
 
 /// Drives all 17 Tomba skeleton joints directly from `tomba2_core`'s 1:1 `SkeletalAnimPlayer`.

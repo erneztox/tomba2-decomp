@@ -3,7 +3,7 @@
 //! camera-facing SPRT billboards, real cylinder hitbox gizmos (`H`), and UTF-8 text banners (`E`).
 
 use crate::manifest::AssetManifest;
-use crate::player::{CameraMode, TombaPlayerRes};
+use crate::player::{CameraMode, PendingActionInputs, TombaAnimBankRes, TombaPlayerRes};
 use crate::schedule::{GameStateRes, TombaSet};
 use crate::world_viewer::{ActiveAreaState, AreaChangedEvent, DebugFlyCamera};
 use bevy::prelude::*;
@@ -336,18 +336,26 @@ fn handle_area_actors_reload(
     );
 }
 
-/// Step 2 (`TombaSet::WorldActors` at 30 Hz): deterministic actor updates & cylinder collisions.
+/// Step 2 (`TombaSet::WorldActors` at 30 Hz): deterministic actor updates, weapon hits & cylinder collisions.
 fn step_world_actors(
     mut pending: ResMut<PendingInteractInput>,
+    mut action_inputs: ResMut<PendingActionInputs>,
+    bank_res: Res<TombaAnimBankRes>,
     mut player: ResMut<TombaPlayerRes>,
     mut game: ResMut<GameStateRes>,
     text_bank: Res<TextBankRes>,
     mut world_actors: ResMut<WorldActorsRes>,
 ) {
     let interact = std::mem::take(&mut pending.pressed);
-    world_actors
-        .0
-        .step_tick(&mut player.0, &mut game.0, &text_bank.0, interact);
+    let grab = std::mem::take(&mut action_inputs.grab_for_actors);
+    world_actors.0.step_tick(
+        &mut player.0,
+        &mut game.0,
+        &text_bank.0,
+        bank_res.0.as_ref(),
+        interact,
+        grab,
+    );
 }
 
 fn sync_world_actor_visuals(

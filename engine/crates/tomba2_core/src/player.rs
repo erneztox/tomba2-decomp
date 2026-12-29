@@ -24,7 +24,9 @@
 use crate::actor::{Actor, PlayerActorExtra};
 use crate::anim::{AnimBank, SkeletalAnimPlayer};
 use crate::fixed::Fx16_16;
+use crate::player_moveset::ThrownActorEvent;
 use crate::scld::{cell_flags, ps1_step_wrapped_angle_toward, ScldFile, ScldSolver};
+use crate::weapons::{ActiveWeaponProjectile, ClothesKind, WeaponKind};
 
 /// Horizontal speed & jump constants per pants tier (`D_800A455C` & `D_800A457C` in `MAIN.EXE`).
 #[derive(Debug, Clone, Copy)]
@@ -102,6 +104,14 @@ pub struct PlayerInput {
     pub jump_just_pressed: bool,
     /// True while Dash / Run button is held (`a[0x165]`)
     pub dash_held: bool,
+    /// True while Attack / Weapon button is held (`J` / `X` / Click) — charges weapon after 21 ticks
+    pub attack_held: bool,
+    /// True on the single tick Attack was freshly pressed
+    pub attack_just_pressed: bool,
+    /// True on the single tick Grab / Throw / Release button (`K` / `F`) was freshly pressed
+    pub grab_just_pressed: bool,
+    /// True on the single tick Suit Special (`R` — Evil Pig Robe / Bird Dive) was freshly pressed
+    pub special_just_pressed: bool,
 }
 
 /// Complete deterministic player simulation state mirroring `MAIN.EXE`'s Tomba actor struct.
@@ -192,6 +202,58 @@ pub struct TombaPlayer {
     pub plane_angle_rad: f32,
     /// Cooldown ticks after switching planes at a `0xC000` junction.
     pub junction_cooldown: u8,
+
+    // Full moveset fields (`MAIN.EXE` weapons, grab/throw, swim, climb, swing, suits, damage):
+    /// `Actor +0x6C`: equipped weapon (`0..=9`).
+    pub equipped_weapon: WeaponKind,
+    /// `Actor +0x6F`: equipped suit/clothes (updates `extra.appearance_and_physics`).
+    pub equipped_clothes: ClothesKind,
+    /// Maximum vitality in half-hearts (default `8` = 4 hearts).
+    pub max_health: u16,
+    /// `Actor +0x146`: attack phase (`0` none, `1` swing, `2` charge, `3` release).
+    pub attack_phase: u8,
+    /// `Actor +0xBF`: charge hold tick counter (reaches `0x15` = 21 ticks).
+    pub attack_charge_ticks: u8,
+    /// `Actor +0xBE`: charged attack ready flag.
+    pub attack_charged: bool,
+    /// Vertical aim for weapon (`+1` up, `0` forward, `-1` down).
+    pub attack_aim_dir: i8,
+    /// Live weapon swings & projectiles (Blackjack, Grapple, Boomerangs, Hammers).
+    pub active_projectiles: Vec<ActiveWeaponProjectile>,
+    /// `Actor +0x10`: index into `WorldActorManager::actors` when biting/carrying a target.
+    pub grabbed_actor_index: Option<usize>,
+    /// Index into `D_800A4694` pitch curve during throw (`action_state = 3` case 6).
+    pub grab_throw_pitch_step: usize,
+    /// Pending thrown-actor velocity event consumed by `WorldActorManager`.
+    pub thrown_actor_event: Option<ThrownActorEvent>,
+    /// `Actor +0x181`: currently swimming in water.
+    pub in_water: bool,
+    /// `SP19E`: active water surface Y (PS1 Y-down).
+    pub water_surface_y: i16,
+    /// `a[7]` sub-phase in `f_UpdateA00TombaWaterSurfaceMotion`.
+    pub water_bob_phase: u8,
+    /// World anchor `(x, y, z)` for ladder/wall climb or rope/bar swing.
+    pub climb_anchor_pos: [i16; 3],
+    pub climb_min_y: i16,
+    pub climb_max_y: i16,
+    pub climb_cooldown: u8,
+    /// Pendulum swing state (`action_state = 25`, `f_UpdateTombaSupportAttachmentAction`).
+    pub swing_angle_4096: i16,
+    pub swing_ang_vel: i16,
+    pub swing_radius: i16,
+    pub swing_actor_index: Option<usize>,
+    /// Animated 2.5D plane switch target (`action_state = 10..13`).
+    pub plane_switch_target_plane: u8,
+    pub plane_switch_target_yaw: u16,
+    pub plane_switch_dir_y: i8,
+    /// Evil Pig Robe magic state (`action_state = 27`).
+    pub evil_pig_power_active: bool,
+    pub evil_pig_pulse_triggered: bool,
+    /// Horizontal knockback direction (`+1` hit from right -> fly left, `-1` hit from left -> fly right).
+    pub damage_knockback_dir: i8,
+    /// Last safe dry-ground position & plane (water drown / KO rescue).
+    pub last_safe_pos: [i16; 3],
+    pub last_safe_plane: u8,
 }
 
 impl Default for TombaPlayer {
@@ -200,9 +262,13 @@ impl Default for TombaPlayer {
         actor.flags = 1;
         actor.active = 1;
         actor.scld_plane = 1;
+        let mut extra = PlayerActorExtra::default();
+        extra.current_health = 8;
+        extra.acknowledged_health = 8;
+        extra.appearance_and_physics = ClothesKind::Normal.physics_bits();
         Self {
             actor,
-            extra: PlayerActorExtra::default(),
+            extra,
             anim: SkeletalAnimPlayer::new(17),
             prev_pos_x: Fx16_16::ZERO,
             prev_pos_y: Fx16_16::ZERO,
@@ -245,6 +311,36 @@ impl Default for TombaPlayer {
             ground_junction_flags: 0,
             plane_angle_rad: 0.0,
             junction_cooldown: 0,
+            equipped_weapon: WeaponKind::Blackjack,
+            equipped_clothes: ClothesKind::Normal,
+            max_health: 8,
+            attack_phase: 0,
+            attack_charge_ticks: 0,
+            attack_charged: false,
+            attack_aim_dir: 0,
+            active_projectiles: Vec::new(),
+            grabbed_actor_index: None,
+            grab_throw_pitch_step: 0,
+            thrown_actor_event: None,
+            in_water: false,
+            water_surface_y: 0,
+            water_bob_phase: 0,
+            climb_anchor_pos: [0; 3],
+            climb_min_y: 0,
+            climb_max_y: 0,
+            climb_cooldown: 0,
+            swing_angle_4096: 0,
+            swing_ang_vel: 0,
+            swing_radius: 0x120,
+            swing_actor_index: None,
+            plane_switch_target_plane: 1,
+            plane_switch_target_yaw: 0,
+            plane_switch_dir_y: 0,
+            evil_pig_power_active: false,
+            evil_pig_pulse_triggered: false,
+            damage_knockback_dir: 1,
+            last_safe_pos: [0; 3],
+            last_safe_plane: 1,
         }
     }
 }
@@ -275,6 +371,8 @@ impl TombaPlayer {
         self.actor.scld_plane = spawn_plane;
         // MAIN.EXE convention: actor.pos_y sits `ground_half_height` (140) above the floor
         self.actor.set_int_pos(spawn_x, floor_y.wrapping_sub(self.ground_half_height), spawn_z);
+        self.last_safe_pos = [spawn_x, floor_y.wrapping_sub(self.ground_half_height), spawn_z];
+        self.last_safe_plane = spawn_plane;
         self.update_movement_orientation(scld, solver);
         self.actor.has_ground_contact = 0;
         self.resolve_ground_terrain_contact(scld, solver);
@@ -350,6 +448,15 @@ impl TombaPlayer {
         if self.junction_cooldown > 0 {
             self.junction_cooldown -= 1;
         }
+        if self.climb_cooldown > 0 {
+            self.climb_cooldown -= 1;
+        }
+        if self.extra.damage_recovery_timer > 0 {
+            self.extra.damage_recovery_timer -= 1;
+        }
+
+        // Advance active weapon swings / projectiles every tick
+        self.step_active_projectiles();
 
         // `f_UpdateTombaActionState` (`0x80058918`): `a[0x165]` tracks dash button
         self.dash_active = u8::from(input.dash_held);
@@ -358,6 +465,20 @@ impl TombaPlayer {
             0 => self.update_default_ground_action(input, scld, solver, bank),
             1 => self.update_ground_movement_action(input, scld, solver, bank),
             2 => self.update_jump_action(input, scld, solver, bank),
+            3 | 16 => self.update_grab_and_throw_action(input, scld, solver, bank),
+            4 => self.update_climb_jumpoff_action(input, scld, solver, bank),
+            5 | 50 => self.update_ground_weapon_attack_action(input, scld, solver, bank),
+            6 => self.update_air_weapon_attack_action(input, scld, solver, bank),
+            7 => self.update_ledge_hang_action(input, scld, solver, bank),
+            8 => self.update_swing_launch_action(input, scld, solver, bank),
+            9 => self.update_cling_attack_action(input, bank),
+            10 | 11 | 12 | 13 => self.update_plane_switch_action(scld, solver, bank),
+            19 => self.update_damage_knockback_action(scld, solver, bank),
+            20 => self.update_climb_action(input, scld, solver, bank),
+            25 => self.update_support_swing_action(input, scld, solver, bank),
+            27 => self.update_evil_pig_robe_power_action(bank),
+            28 => self.update_bird_bounce_action(input, scld, solver, bank),
+            29 => self.update_swimming_action(input, scld, solver, bank),
             _ => {
                 self.action_state = 0;
                 self.sub_state = 0;
@@ -368,7 +489,7 @@ impl TombaPlayer {
     }
 
     /// `f_ReadTombaDirectionalInput` (`0x80055e28`).
-    fn read_directional_input(&mut self, input: PlayerInput, apply_facing: bool) {
+    pub(crate) fn read_directional_input(&mut self, input: PlayerInput, apply_facing: bool) {
         let prev_dir = self.dir_input & 1;
         let mut out = if input.move_x > 0 {
             self.stick_tier = 3;
@@ -395,7 +516,7 @@ impl TombaPlayer {
 
     /// `f_ApplyTombaFacingYaw` (`0x80055284`).
     #[inline]
-    fn apply_facing_yaw(&mut self) {
+    pub(crate) fn apply_facing_yaw(&mut self) {
         if self.facing != 0 {
             self.yaw_4096 = self.plane_yaw_4096.wrapping_sub(0x800) & 0x0FFF;
         } else {
@@ -404,7 +525,7 @@ impl TombaPlayer {
     }
 
     /// `f_UpdateTombaModelOrientationFromFacing` (`0x800551c4`).
-    fn update_model_orientation_from_facing(&mut self) {
+    pub(crate) fn update_model_orientation_from_facing(&mut self) {
         if self.actor.has_ground_contact != 0 {
             if self.facing != 0 {
                 self.yaw_4096 = self.plane_yaw_4096.wrapping_sub(0x800) & 0x0FFF;
@@ -424,7 +545,7 @@ impl TombaPlayer {
     }
 
     /// `f_UpdateTombaMovementOrientation` (`0x80055d5c`).
-    fn update_movement_orientation(&mut self, scld: &ScldFile, solver: &mut ScldSolver) {
+    pub(crate) fn update_movement_orientation(&mut self, scld: &ScldFile, solver: &mut ScldSolver) {
         let cur_x = self.actor.pos_x.int_part();
         let cur_y = self.actor.pos_y.int_part();
         let cur_z = self.actor.pos_z.int_part();
@@ -460,7 +581,7 @@ impl TombaPlayer {
     }
 
     /// `f_UpdateTombaHorizontalMovementSpeed` (`0x80055fbc`) — complete 1:1 port.
-    fn update_horizontal_movement_speed(&mut self, cmd: u8) {
+    pub(crate) fn update_horizontal_movement_speed(&mut self, cmd: u8) {
         let pants_idx = (self.extra.equipped_pants as usize).min(PANTS_TABLE.len() - 1);
         let phys = PANTS_TABLE[pants_idx];
 
@@ -637,7 +758,7 @@ impl TombaPlayer {
 
     /// `f_AdvanceTombaAlongMovementVector` (`0x80056b48`) +
     /// `f_UpdateTombaForwardTerrainContact` (`0x80054650`).
-    fn advance_along_movement_vector(&mut self, no_y: bool, scld: &ScldFile, solver: &mut ScldSolver) {
+    pub(crate) fn advance_along_movement_vector(&mut self, no_y: bool, scld: &ScldFile, solver: &mut ScldSolver) {
         let dx_fixed = (self.dir_x as i32) * (self.speed as i32);
         let dz_fixed = (self.dir_z as i32) * (self.speed as i32);
         self.actor.pos_x = self.actor.pos_x.wrapping_add(Fx16_16::from_raw(dx_fixed));
@@ -724,7 +845,7 @@ impl TombaPlayer {
     ///
     /// Probes center (`0`), front (`+50`), and back (`-50`) at `pos_y + ground_half_height` (`+140`),
     /// snaps `actor.pos_y += delta_y` on hit, and loads the terrain profile tangent `(dir_x, dir_y, dir_z)`.
-    fn resolve_ground_terrain_contact(&mut self, scld: &ScldFile, solver: &mut ScldSolver) -> u8 {
+    pub(crate) fn resolve_ground_terrain_contact(&mut self, scld: &ScldFile, solver: &mut ScldSolver) -> u8 {
         self.ground_junction_flags = 0;
         self.ground_surface_kind = 0;
 
@@ -808,7 +929,7 @@ impl TombaPlayer {
     }
 
     /// `f_ResolveTombaOverheadTerrainContact` (`0x800541f4`).
-    fn resolve_overhead_terrain_contact(&mut self, scld: &ScldFile, solver: &mut ScldSolver) -> bool {
+    pub(crate) fn resolve_overhead_terrain_contact(&mut self, scld: &ScldFile, solver: &mut ScldSolver) -> bool {
         let mut dy: i16 = -0x82;
         if self.airborne_phase != 0 {
             dy = -0x5A;
@@ -857,7 +978,7 @@ impl TombaPlayer {
     }
 
     /// `f_UpdateTombaLostGroundSupportMotion` (`0x80056c00`).
-    fn update_lost_ground_support_motion(&mut self, keep_attached: bool, bank: Option<&AnimBank>) {
+    pub(crate) fn update_lost_ground_support_motion(&mut self, keep_attached: bool, bank: Option<&AnimBank>) {
         if (self.actor.has_ground_contact | self.airborne_phase) != 0 {
             self.lost_ground_vel = 0;
             self.lost_ground_detached = 0;
@@ -1086,6 +1207,16 @@ impl TombaPlayer {
         self.actor.pos_y = self.actor.pos_y.wrapping_add(Fx16_16::from_int(8));
         self.resolve_ground_terrain_contact(scld, solver);
 
+        if self.check_water_hazard_entry(bank) {
+            return;
+        }
+        if self.check_climbable_wall_entry(input, bank) {
+            return;
+        }
+        if self.try_start_combat_or_special_input(input, false, false, bank) {
+            return;
+        }
+
         let jumped = self.process_jump_input(input);
         if !jumped {
             if (self.dir_input & 2) != 0 {
@@ -1112,7 +1243,7 @@ impl TombaPlayer {
         }
 
         if (self.actor.has_ground_contact & 0x80) != 0 && !jumped {
-            self.try_junction_plane_switch(input, scld, solver);
+            self.try_junction_plane_switch(input, scld, solver, bank);
         }
 
         self.update_model_orientation_from_facing();
@@ -1150,6 +1281,16 @@ impl TombaPlayer {
         self.actor.pos_y = self.actor.pos_y.wrapping_add(Fx16_16::from_int(8));
         self.resolve_ground_terrain_contact(scld, solver);
 
+        if self.check_water_hazard_entry(bank) {
+            return;
+        }
+        if self.check_climbable_wall_entry(input, bank) {
+            return;
+        }
+        if self.try_start_combat_or_special_input(input, false, false, bank) {
+            return;
+        }
+
         let jumped = self.process_jump_input(input);
         if !jumped && (self.move_flags & 2) != 0 {
             self.action_state = 0;
@@ -1163,7 +1304,7 @@ impl TombaPlayer {
             }
         }
         if !jumped && (self.actor.has_ground_contact & 0x80) != 0 {
-            self.try_junction_plane_switch(input, scld, solver);
+            self.try_junction_plane_switch(input, scld, solver, bank);
         }
 
         if (self.move_flags & 4) == 0 {
@@ -1198,21 +1339,39 @@ impl TombaPlayer {
                 if let Some(b) = bank {
                     self.anim.advance(b);
                 }
-                self.update_airborne_motion(input, scld, solver);
+                self.update_airborne_motion(input, scld, solver, bank);
+                if self.check_water_hazard_entry(bank) {
+                    return;
+                }
                 self.resolve_post_airborne_action(bank);
             }
             1 => {
+                if self.try_start_combat_or_special_input(input, true, false, bank) {
+                    return;
+                }
+                if self.check_climbable_wall_entry(input, bank) {
+                    return;
+                }
                 if let Some(b) = bank {
                     self.anim.advance(b);
                 }
-                self.update_airborne_motion(input, scld, solver);
+                self.update_airborne_motion(input, scld, solver, bank);
+                if self.check_water_hazard_entry(bank) {
+                    return;
+                }
                 self.resolve_post_airborne_action(bank);
             }
             2 => {
-                // Landing recovery (`0x17`), cancelable by movement or jumping!
+                // Landing recovery (`0x17`), cancelable by movement, attack, or jumping!
                 let anim_done = bank.map(|b| self.anim.advance(b)).unwrap_or(1);
                 self.actor.pos_y = self.actor.pos_y.wrapping_add(Fx16_16::from_int(8));
                 self.resolve_ground_terrain_contact(scld, solver);
+                if self.check_water_hazard_entry(bank) {
+                    return;
+                }
+                if self.try_start_combat_or_special_input(input, false, false, bank) {
+                    return;
+                }
 
                 let jumped = self.process_jump_input(input);
                 if !jumped {
@@ -1238,7 +1397,7 @@ impl TombaPlayer {
                 }
 
                 if (self.actor.has_ground_contact & 0x80) != 0 && !jumped {
-                    self.try_junction_plane_switch(input, scld, solver);
+                    self.try_junction_plane_switch(input, scld, solver, bank);
                 }
                 self.update_lost_ground_support_motion(false, bank);
             }
@@ -1250,8 +1409,15 @@ impl TombaPlayer {
         self.update_model_orientation_from_facing();
     }
 
-    /// `f_UpdateTombaAirborneMotion` (`0x800574e0`) — exact `a[7]` cases `0, 1, 2, 3`.
-    fn update_airborne_motion(&mut self, input: PlayerInput, scld: &ScldFile, solver: &mut ScldSolver) {
+    /// `f_UpdateTombaAirborneMotion` (`0x800574e0`) — exact `a[7]` cases `0, 1, 2, 3`,
+    /// including `f_UpdateTombaFallPoseAndGetSpeedLimit` (`0x80057150`, Squirrel Suit glide/flap/dive).
+    pub(crate) fn update_airborne_motion(
+        &mut self,
+        input: PlayerInput,
+        scld: &ScldFile,
+        solver: &mut ScldSolver,
+        bank: Option<&AnimBank>,
+    ) {
         if self.air_state == 0 {
             // `f_ResetTombaAirborneContactState` (`0x8005749c`)
             self.jump_hold_ticks = 0;
@@ -1299,10 +1465,11 @@ impl TombaPlayer {
                 }
             }
             2 | 3 => {
-                // Descending phase
+                // Descending phase (with Squirrel Suit glide/flap/dive speed limit!)
+                let max_vy = self.update_fall_pose_and_speed_limit(input, bank);
                 self.resolve_overhead_terrain_contact(scld, solver);
                 if self.actor.has_ground_contact == 0 {
-                    self.dir_y = (self.dir_y.saturating_add(GRAVITY_PER_TICK)).min(FALL_MAX_VY);
+                    self.dir_y = (self.dir_y.saturating_add(GRAVITY_PER_TICK)).min(max_vy);
                     self.actor.pos_y = self
                         .actor
                         .pos_y
@@ -1328,7 +1495,7 @@ impl TombaPlayer {
     }
 
     /// `f_ResolveTombaPostAirborneAction` (`0x80057c08`).
-    fn resolve_post_airborne_action(&mut self, bank: Option<&AnimBank>) {
+    pub(crate) fn resolve_post_airborne_action(&mut self, bank: Option<&AnimBank>) {
         if self.actor.has_ground_contact == 0 {
             return;
         }
@@ -1349,8 +1516,14 @@ impl TombaPlayer {
         }
     }
 
-    /// Optional Up/Down plane switch at `0xC000` junction cells.
-    fn try_junction_plane_switch(&mut self, input: PlayerInput, scld: &ScldFile, solver: &mut ScldSolver) {
+    /// Animated Up/Down 2.5D plane switch at `0xC000` junction cells (`action_state = 12/13`).
+    fn try_junction_plane_switch(
+        &mut self,
+        input: PlayerInput,
+        scld: &ScldFile,
+        solver: &mut ScldSolver,
+        bank: Option<&AnimBank>,
+    ) {
         if input.move_y == 0
             || self.junction_cooldown != 0
             || (self.ground_junction_flags & cell_flags::JUNCTION_MASK) != cell_flags::JUNCTION_MASK
@@ -1372,16 +1545,12 @@ impl TombaPlayer {
             return;
         };
 
-        if let Some(new_hit) = solver.query_terrain_surface(scld, target_plane, px, py, pz) {
-            self.actor.scld_plane = new_hit.plane_index;
-            self.actor.set_int_pos(
-                new_hit.x,
-                new_hit.hit.floor_y.wrapping_sub(self.ground_half_height),
-                new_hit.z,
-            );
-            self.speed = 0;
-            self.junction_cooldown = 12;
-            self.update_movement_orientation(scld, solver);
+        if solver
+            .query_terrain_surface(scld, target_plane, px, py, pz)
+            .is_some()
+        {
+            let target_yaw = self.plane_yaw_4096;
+            self.start_animated_plane_switch(target_plane, input.move_y, target_yaw, bank);
         }
     }
 

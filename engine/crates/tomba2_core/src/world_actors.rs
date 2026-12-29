@@ -14,6 +14,7 @@
 //! PS1 area overlays through `scripts/extract_actors.py`) and `assets/text/*.json`
 //! for real UTF-8 signpost & dialogue strings.
 
+use crate::anim::AnimBank;
 use crate::fixed::Fx16_16;
 use crate::player::TombaPlayer;
 use crate::scld::ps1_ratan2;
@@ -395,6 +396,15 @@ pub struct LiveWorldActor {
     pub door_swing_dir: u8,
     /// Cooperative Actor Script VM instance (`MAIN 0x80041098`).
     pub script_vm: ActorScriptVm,
+    /// Enemy vitality (defeated when reaching 0).
+    pub hp: u8,
+    /// Remaining stun/invulnerability ticks after weapon hit.
+    pub stunned_ticks: u16,
+    /// Active ballistic throw velocity (`[vx, vy, vz]` in PS1 units/tick) after Tomba throws this actor.
+    pub thrown_vel: Option<[f32; 3]>,
+    pub thrown_ticks: u16,
+    /// True if this actor acts as a rope / swing / grab-handle anchor (`action_state = 25`).
+    pub is_swing_anchor: bool,
 }
 
 impl LiveWorldActor {
@@ -412,6 +422,11 @@ impl LiveWorldActor {
             && !(archetype == ActorArchetype::Pickup && consumed);
         let pos = def.pos;
         let door_swing_dir = (def.slot & 1) as u8;
+        let lname = def.handler_name.to_ascii_lowercase();
+        let is_swing_anchor = lname.contains("swing")
+            || lname.contains("rope")
+            || lname.contains("grabhandle")
+            || lname.contains("suspension");
         Self {
             def,
             archetype,
@@ -434,6 +449,11 @@ impl LiveWorldActor {
             phase_ticks: 0,
             door_swing_dir,
             script_vm: ActorScriptVm::default(),
+            hp: 2,
+            stunned_ticks: 0,
+            thrown_vel: None,
+            thrown_ticks: 0,
+            is_swing_anchor,
         }
     }
 
@@ -668,8 +688,51 @@ impl WorldActorManager {
         player: &mut TombaPlayer,
         game: &mut GameState,
         text_bank: &TextBank,
+        bank: Option<&AnimBank>,
         interact_just_pressed: bool,
+        grab_just_pressed: bool,
     ) {
+        // 0. Consume pending thrown-actor launch from Tomba (`action_state = 3` case 6)
+        if let Some(ev) = player.thrown_actor_event.take() {
+            if let Some(act) = self.actors.get_mut(ev.actor_index) {
+                act.thrown_vel = Some([ev.vel_x, ev.vel_y, ev.vel_z]);
+                act.thrown_ticks = 45;
+                act.stunned_ticks = 45;
+            }
+        }
+
+        // 0b. Consume Evil Pig Robe magic shockwave (`action_state = 27`)
+        if player.evil_pig_pulse_triggered {
+            player.evil_pig_pulse_triggered = false;
+            let px = player.actor.pos_x.to_f32();
+            let py = player.actor.pos_y.to_f32();
+            let pz = player.actor.pos_z.to_f32();
+            let mut hit_count = 0u32;
+            for act in &mut self.actors {
+                if !act.visible || act.archetype != ActorArchetype::Enemy {
+                    continue;
+                }
+                let dx = act.pos[0] - px;
+                let dy = act.pos[1] - py;
+                let dz = act.pos[2] - pz;
+                if dx * dx + dy * dy + dz * dz <= 650.0 * 650.0 {
+                    act.visible = false;
+                    act.consumed = true;
+                    hit_count += 1;
+                }
+            }
+            if hit_count > 0 {
+                let ap = hit_count * 250;
+                game.grant_ap(ap);
+                self.banner = Some(ActiveMessageBanner {
+                    title: "Poder Capa Cerdo Malvado".to_string(),
+                    body: format!("{hit_count} enemigo(s) derrotado(s) (+{ap} AP)"),
+                    ttl_ticks: Some(75),
+                });
+                self.banner_actor_index = None;
+            }
+        }
+
         // 1. Tick active toast banner TTL
         if let Some(banner) = &mut self.banner {
             if let Some(ttl) = &mut banner.ttl_ticks {
@@ -703,6 +766,8 @@ impl WorldActorManager {
 
         let mut best_prompt: Option<(i16, InteractionPrompt)> = None;
         let mut interacted_index: Option<usize> = None;
+        let mut chest_hit_by_weapon: Option<usize> = None;
+        let mut swing_grab_target: Option<(usize, [i16; 3], i16)> = None;
 
         for idx in 0..self.actors.len() {
             let actor = &mut self.actors[idx];
@@ -710,6 +775,45 @@ impl WorldActorManager {
             actor.prev_extra_yaw_4096 = actor.extra_yaw_4096;
             actor.prev_visual_y_offset = actor.visual_y_offset;
             actor.phase_ticks = actor.phase_ticks.wrapping_add(1);
+            if actor.stunned_ticks > 0 {
+                actor.stunned_ticks -= 1;
+            }
+
+            // Sync held target transform (`f_UpdateHeldGrabTargetTransform 0x8005b20c`)
+            if player.grabbed_actor_index == Some(idx) {
+                let y_off = actor.cylinder().y_off as f32;
+                actor.pos = [
+                    player.actor.pos_x.to_f32(),
+                    player.actor.pos_y.to_f32() - y_off - 40.0,
+                    player.actor.pos_z.to_f32(),
+                ];
+                actor.extra_yaw_4096 = (player.yaw_4096 as i16).wrapping_sub(actor.def.turn[1]);
+                continue;
+            }
+
+            // Step ballistic arc for a thrown actor
+            if let Some(vel) = &mut actor.thrown_vel {
+                actor.pos[0] += vel[0];
+                actor.pos[1] += vel[1];
+                actor.pos[2] += vel[2];
+                vel[1] += 2.4; // PS1 Y-down gravity
+                actor.extra_yaw_4096 = actor.extra_yaw_4096.wrapping_add(0x180);
+                if actor.thrown_ticks <= 1 {
+                    actor.thrown_vel = None;
+                    actor.visible = false;
+                    actor.consumed = true;
+                    game.grant_ap(200);
+                    self.banner = Some(ActiveMessageBanner {
+                        title: "Enemigo lanzado".to_string(),
+                        body: "¡Impacto! (+200 AP)".to_string(),
+                        ttl_ticks: Some(60),
+                    });
+                    self.banner_actor_index = None;
+                } else {
+                    actor.thrown_ticks -= 1;
+                }
+                continue;
+            }
 
             // Step cooperative script VM if running
             if actor.script_vm.is_running() {
@@ -761,6 +865,13 @@ impl WorldActorManager {
                         actor.consumed = true;
                         actor.visible = false;
                         game.pickups_collected = game.pickups_collected.saturating_add(1);
+                        if let Some(p) = &actor.def.pickup {
+                            if p.reward == 0 {
+                                player.heal(2);
+                            } else if p.reward == 1 {
+                                player.heal(4);
+                            }
+                        }
                         let (ap_gain, label) = grant_pickup_reward(&actor.def, self.area_id, game);
                         self.banner = Some(ActiveMessageBanner {
                             title: "Objeto recogido".to_string(),
@@ -792,6 +903,14 @@ impl WorldActorManager {
                     }
                     // Interaction proximity check (slightly wider radius so Tomba can stand next to chest)
                     if !actor.consumed {
+                        // Also allow opening chests by hitting them with Blackjack/Hammer/Boomerang!
+                        if player
+                            .active_projectiles
+                            .iter()
+                            .any(|p| p.alive && test_actor_cylinder_overlap(p.cylinder(), cyl).is_some())
+                        {
+                            chest_hit_by_weapon = Some(idx);
+                        }
                         if let Some(ov) = test_actor_cylinder_overlap_with_radius(
                             tomba_cyl,
                             cyl,
@@ -883,14 +1002,76 @@ impl WorldActorManager {
                 }
 
                 ActorArchetype::Enemy => {
+                    // 1. Check active weapon projectile hits on this enemy
+                    let mut weapon_hit_dmg = 0u8;
+                    for proj in &mut player.active_projectiles {
+                        if !proj.alive || actor.stunned_ticks > 0 {
+                            continue;
+                        }
+                        if test_actor_cylinder_overlap(proj.cylinder(), cyl).is_some() {
+                            weapon_hit_dmg = if proj.charged { 2 } else { 1 };
+                            if proj.weapon.is_grapple() {
+                                proj.phase = 1; // retract grapple
+                            }
+                            break;
+                        }
+                    }
+                    if weapon_hit_dmg > 0 {
+                        actor.stunned_ticks = 24;
+                        actor.hp = actor.hp.saturating_sub(weapon_hit_dmg);
+                        actor.visual_y_offset = -18.0;
+                        if actor.hp == 0 {
+                            actor.visible = false;
+                            actor.consumed = true;
+                            let ap = 200;
+                            game.grant_ap(ap);
+                            self.banner = Some(ActiveMessageBanner {
+                                title: "Enemigo derrotado".to_string(),
+                                body: format!("{} (+{} AP)", actor.def.handler_name, ap),
+                                ttl_ticks: Some(60),
+                            });
+                            self.banner_actor_index = None;
+                            continue;
+                        }
+                    } else if actor.visual_y_offset < 0.0 {
+                        actor.visual_y_offset = (actor.visual_y_offset + 3.0).min(0.0);
+                    }
+
+                    // 2. Check Tomba <-> Enemy contact (bite/grab on top or K key, or damage on side!)
+                    if player.grabbed_actor_index.is_none() && grab_just_pressed {
+                        if test_actor_cylinder_overlap_with_radius(
+                            tomba_cyl,
+                            cyl,
+                            cyl.radius.saturating_add(70),
+                        )
+                        .is_some()
+                        {
+                            player.start_grab_actor(idx, false, bank);
+                            continue;
+                        }
+                    }
+
                     match classify_tomba_actor_cylinder_contact(tomba_cyl, cyl, 1) {
-                        CylinderContact::Top { .. } if player.airborne_phase != 0 && player.dir_y >= 0 => {
-                            // Stomp rebound (`f_StartActorImpactOrTombaRebound`)
-                            player.dir_y = STOMP_REBOUND_VY;
-                            player.airborne_phase = 1;
-                            player.action_state = 2;
-                            player.sub_state = 1;
-                            player.air_state = 1;
+                        CylinderContact::Top { .. }
+                            if player.airborne_phase != 0 && player.dir_y >= 0 =>
+                        {
+                            if player.grabbed_actor_index.is_none() {
+                                // Bite & grab enemy (`action_state = 3`, `f_UpdateTombaGrabAndThrowAction`)
+                                player.start_grab_actor(idx, false, bank);
+                            } else {
+                                // Stomp rebound (`f_StartActorImpactOrTombaRebound`)
+                                player.dir_y = STOMP_REBOUND_VY;
+                                player.airborne_phase = 1;
+                                player.action_state = 2;
+                                player.sub_state = 1;
+                                player.air_state = 1;
+                            }
+                        }
+                        CylinderContact::Side { .. } | CylinderContact::UpperSide { .. }
+                            if actor.stunned_ticks == 0 && !player.is_invulnerable() =>
+                        {
+                            let enemy_on_right = actor.pos[0] >= player.actor.pos_x.to_f32();
+                            player.apply_damage(1, enemy_on_right, bank);
                         }
                         _ => {}
                     }
@@ -921,8 +1102,43 @@ impl WorldActorManager {
                     }
                 }
 
-                ActorArchetype::Prop => {}
+                ActorArchetype::Prop => {
+                    // Rope / swing / grab-handle anchors (`action_state = 25`)
+                    if actor.is_swing_anchor
+                        && player.swing_actor_index.is_none()
+                        && player.climb_cooldown == 0
+                        && swing_grab_target.is_none()
+                    {
+                        let anchor = [
+                            actor.pos[0].round() as i16,
+                            actor.pos[1].round() as i16,
+                            actor.pos[2].round() as i16,
+                        ];
+                        let grapple_hit = player.active_projectiles.iter().any(|p| {
+                            p.alive
+                                && p.weapon.is_grapple()
+                                && test_actor_cylinder_overlap_with_radius(p.cylinder(), cyl, 120)
+                                    .is_some()
+                        });
+                        let jump_grab = player.airborne_phase != 0
+                            && grab_just_pressed
+                            && test_actor_cylinder_overlap_with_radius(tomba_cyl, cyl, 160)
+                                .is_some();
+                        if grapple_hit || jump_grab {
+                            swing_grab_target = Some((idx, anchor, 0x120));
+                        }
+                    }
+                }
             }
+        }
+
+        if let Some((s_idx, anchor, rad)) = swing_grab_target {
+            player.start_swing_attachment(Some(s_idx), anchor, rad, bank);
+            player.active_projectiles.clear();
+        }
+
+        if interacted_index.is_none() {
+            interacted_index = chest_hit_by_weapon;
         }
 
         self.prompt = best_prompt.map(|(_, p)| p);
@@ -1192,7 +1408,7 @@ mod tests {
             chest_pos[1] as i16,
             chest_pos[2] as i16,
         );
-        mgr.step_tick(&mut player, &mut game, &bank, true);
+        mgr.step_tick(&mut player, &mut game, &bank, None, true, false);
         assert_eq!(game.chests_opened, 1);
         assert_eq!(mgr.chest_stats().0, 1);
 
@@ -1211,7 +1427,7 @@ mod tests {
             crystal_pos[1] as i16,
             crystal_pos[2] as i16,
         );
-        mgr.step_tick(&mut player, &mut game, &bank, false);
+        mgr.step_tick(&mut player, &mut game, &bank, None, false, false);
         assert_eq!(game.pickups_collected, 1);
         assert!(game.ap >= 100);
 
@@ -1228,7 +1444,7 @@ mod tests {
             sign_pos[2] as i16,
         );
         mgr.banner = None;
-        mgr.step_tick(&mut player, &mut game, &bank, true);
+        mgr.step_tick(&mut player, &mut game, &bank, None, true, false);
         let banner = mgr.banner.as_ref().expect("signpost banner should open");
         assert!(!banner.body.is_empty());
     }

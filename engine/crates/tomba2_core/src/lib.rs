@@ -6,6 +6,7 @@
 
 pub mod actor;
 pub mod anim;
+pub mod area_cameras;
 pub mod camera;
 pub mod fixed;
 pub mod player;

@@ -2,10 +2,11 @@
 //! into Bevy with live area switching, SCLD surface visualization, and optional free debug camera.
 
 use crate::manifest::AssetManifest;
-use crate::player::{CameraMode, TombaPlayerRes};
+use crate::player::{CameraMode, GameCameraRes, TombaPlayerRes};
 use crate::schedule::ScratchpadRes;
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::prelude::*;
+use tomba2_core::area_cameras::area_display_name;
 use tomba2_core::fixed::game_to_bevy_xyz;
 use tomba2_core::scld::{collect_plane_visual_segments, ScldFile, ScldVisualSegment};
 
@@ -377,19 +378,23 @@ fn update_hud_text(
     active: Res<ActiveAreaState>,
     scratch: Res<ScratchpadRes>,
     player: Res<TombaPlayerRes>,
+    game_cam: Res<GameCameraRes>,
     cam_mode: Res<CameraMode>,
     mut q: Query<&mut Text, With<HudText>>,
 ) {
     if let Ok(mut text) = q.get_single_mut() {
         let planes = active.scld.as_ref().map(|s| s.plane_count).unwrap_or(0);
         let t = &player.0;
+        let c = &game_cam.0;
         let cam_label = match *cam_mode {
-            CameraMode::Rail25D => "RAIL 2.5D",
+            CameraMode::GameCamera => "GAME 1:1",
             CameraMode::DebugFly => "FREE FLY",
         };
         **text = format!(
-            "Tomba! 2 Bevy | Area {} (planos: {}) | Plano #{} | Pos: ({}, {}, {}) | Spd: {} vy={} | St: {}/{}/{} | Clip: 0x{:02X} | Cam: {} | Tick: {}\n\
-             A/D: correr | W/S: cruce 2.5D | Espacio/Z: saltar | Shift: dash | C: camara | V: voltear camara | G: SCLD [{}] | [/]: area",
+            "Tomba! 2 Bevy | {} [{}] (planos: {}) | Plano #{} | Pos: ({}, {}, {}) | Spd: {} vy={} | St: {}/{}/{} | Clip: 0x{:02X}\n\
+             Cam: {} | Zona: {} | Dist: {} | Elev: {} | Bias: {} | UpMode: {} | Tick: {}\n\
+             A/D: correr | W/S: cruce 2.5D | Espacio/Z: saltar | Shift: dash | C: camara | V: mirar arriba | G: SCLD [{}] | [/]: area",
+            area_display_name(c.area_id),
             active.chunk_label,
             planes,
             t.actor.scld_plane,
@@ -403,6 +408,11 @@ fn update_hud_text(
             t.air_state,
             t.anim.clip_id,
             cam_label,
+            c.area_substate,
+            -c.orbit_dist,
+            c.elev_offset,
+            c.look_angle_bias,
+            c.camera_up_mode,
             scratch.0.tick_counter,
             active.overlay_mode.label(),
         );

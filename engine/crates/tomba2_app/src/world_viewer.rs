@@ -1,12 +1,12 @@
-//! Loads real extracted Tomba! 2 areas (`.glb` MDAT geometry + `SCLD` 2.5D collision rails)
-//! into Bevy with live area switching and a free debug camera.
+//! Loads real extracted Tomba! 2 areas (`.glb` MDAT geometry + `SCLD` 2.5D collision surfaces)
+//! into Bevy with live area switching, SCLD surface visualization, and a free debug camera.
 
 use crate::manifest::AssetManifest;
 use crate::schedule::ScratchpadRes;
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::prelude::*;
 use tomba2_core::fixed::game_to_bevy_xyz;
-use tomba2_core::scld::ScldFile;
+use tomba2_core::scld::{collect_plane_visual_segments, ScldFile, ScldVisualSegment};
 
 #[derive(Component)]
 struct LoadedAreaMesh;
@@ -20,12 +20,38 @@ struct DebugFlyCamera {
 #[derive(Component)]
 struct HudText;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScldOverlayMode {
+    Surfaces,
+    Spines,
+    Hidden,
+}
+
+impl ScldOverlayMode {
+    fn next(self) -> Self {
+        match self {
+            Self::Surfaces => Self::Spines,
+            Self::Spines => Self::Hidden,
+            Self::Hidden => Self::Surfaces,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Surfaces => "SURFACES (suelos/rampas/paredes/cruces)",
+            Self::Spines => "SPINES (planos)",
+            Self::Hidden => "OFF",
+        }
+    }
+}
+
 #[derive(Resource)]
 struct ActiveAreaState {
     area_index: usize,
     chunk_label: String,
-    show_scld: bool,
+    overlay_mode: ScldOverlayMode,
     scld: Option<ScldFile>,
+    cached_segments: Vec<ScldVisualSegment>,
     level_count: usize,
 }
 
@@ -33,16 +59,15 @@ pub struct WorldViewerPlugin;
 
 impl Plugin for WorldViewerPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, setup_world)
-            .add_systems(
-                Update,
-                (
-                    handle_area_switch_and_toggles,
-                    debug_camera_controls,
-                    draw_scld_gizmos,
-                    update_hud_text,
-                ),
-            );
+        app.add_systems(Startup, setup_world).add_systems(
+            Update,
+            (
+                handle_area_switch_and_toggles,
+                debug_camera_controls,
+                draw_scld_gizmos,
+                update_hud_text,
+            ),
+        );
     }
 }
 
@@ -51,7 +76,7 @@ fn spawn_area(
     asset_server: &AssetServer,
     manifest: &AssetManifest,
     area_index: usize,
-) -> (String, Option<ScldFile>, usize, Vec3) {
+) -> (String, Option<ScldFile>, Vec<ScldVisualSegment>, usize, Vec3) {
     let playable = manifest.playable_areas();
     let area = playable[area_index % playable.len()];
 
@@ -75,24 +100,35 @@ fn spawn_area(
         }
     });
 
-    // Compute a sensible initial camera focus near plane 0 (if SCLD exists)
+    let cached_segments = scld
+        .as_ref()
+        .map(|s| {
+            s.planes
+                .iter()
+                .flat_map(collect_plane_visual_segments)
+                .collect()
+        })
+        .unwrap_or_default();
+
     let focus = scld
         .as_ref()
         .and_then(|s| s.planes.first())
         .map(|p| {
             let mid_x = (p.xxx1 as f32 + p.xxx2 as f32) * 0.5;
             let mid_z = (p.yyy1 as f32 + p.yyy2 as f32) * 0.5;
-            let mid_y = p
-                .path
-                .first()
-                .map(|s| s.pos as f32)
-                .unwrap_or(0.0);
+            let mid_y = p.path.first().map(|s| s.pos as f32).unwrap_or(0.0);
             let [bx, by, bz] = game_to_bevy_xyz(mid_x, mid_y, mid_z);
             Vec3::new(bx, by, bz)
         })
         .unwrap_or(Vec3::new(40.0, 8.0, 40.0));
 
-    (area.chunk.clone(), scld, area.levels.len(), focus)
+    (
+        area.chunk.clone(),
+        scld,
+        cached_segments,
+        area.levels.len(),
+        focus,
+    )
 }
 
 fn setup_world(
@@ -101,24 +137,19 @@ fn setup_world(
     manifest: Res<AssetManifest>,
 ) {
     let playable = manifest.playable_areas();
-    // Default to Area 0x04 (Town of the Fishermen) if present
     let start_idx = playable
         .iter()
         .position(|a| a.chunk.eq_ignore_ascii_case("0x04"))
         .unwrap_or(0);
 
-    let (chunk_label, scld, level_count, focus) =
+    let (chunk_label, scld, cached_segments, level_count, focus) =
         spawn_area(&mut commands, &asset_server, &manifest, start_idx);
 
     let cam_pos = focus + Vec3::new(18.0, 10.0, 18.0);
     let cam_tf = Transform::from_translation(cam_pos).looking_at(focus, Vec3::Y);
     let (yaw, pitch, _) = cam_tf.rotation.to_euler(EulerRot::YXZ);
 
-    commands.spawn((
-        Camera3d::default(),
-        cam_tf,
-        DebugFlyCamera { yaw, pitch },
-    ));
+    commands.spawn((Camera3d::default(), cam_tf, DebugFlyCamera { yaw, pitch }));
 
     commands.spawn((
         DirectionalLight {
@@ -137,8 +168,9 @@ fn setup_world(
     commands.insert_resource(ActiveAreaState {
         area_index: start_idx,
         chunk_label,
-        show_scld: true,
+        overlay_mode: ScldOverlayMode::Surfaces,
         scld,
+        cached_segments,
         level_count,
     });
 
@@ -169,7 +201,7 @@ fn handle_area_switch_and_toggles(
     mut cam_q: Query<(&mut Transform, &mut DebugFlyCamera)>,
 ) {
     if keys.just_pressed(KeyCode::KeyG) {
-        active.show_scld = !active.show_scld;
+        active.overlay_mode = active.overlay_mode.next();
     }
 
     let playable_len = manifest.playable_areas().len();
@@ -189,12 +221,14 @@ fn handle_area_switch_and_toggles(
         for e in &existing {
             commands.entity(e).despawn_recursive();
         }
-        let next_idx = ((active.area_index as isize + delta).rem_euclid(playable_len as isize)) as usize;
-        let (chunk_label, scld, level_count, focus) =
+        let next_idx =
+            ((active.area_index as isize + delta).rem_euclid(playable_len as isize)) as usize;
+        let (chunk_label, scld, cached_segments, level_count, focus) =
             spawn_area(&mut commands, &asset_server, &manifest, next_idx);
         active.area_index = next_idx;
         active.chunk_label = chunk_label;
         active.scld = scld;
+        active.cached_segments = cached_segments;
         active.level_count = level_count;
 
         if let Ok((mut tf, mut fly)) = cam_q.get_single_mut() {
@@ -256,28 +290,71 @@ fn debug_camera_controls(
 }
 
 fn draw_scld_gizmos(active: Res<ActiveAreaState>, mut gizmos: Gizmos) {
-    if !active.show_scld {
-        return;
-    }
-    let Some(scld) = &active.scld else {
-        return;
-    };
-    for plane in &scld.planes {
-        let y_game = plane
-            .path
-            .first()
-            .map(|s| s.pos as f32)
-            .unwrap_or(0.0);
-        let p0 = Vec3::from(game_to_bevy_xyz(plane.xxx1 as f32, y_game, plane.yyy1 as f32));
-        let p1 = Vec3::from(game_to_bevy_xyz(plane.xxx2 as f32, y_game, plane.yyy2 as f32));
-        let color = if plane.ls != 0 || plane.le != 0 {
-            Color::srgb(0.1, 0.95, 0.5)
-        } else {
-            Color::srgb(1.0, 0.75, 0.1)
-        };
-        gizmos.line(p0, p1, color);
-        gizmos.line(p0, p0 + Vec3::Y * 1.5, Color::srgb(0.2, 0.7, 1.0));
-        gizmos.line(p1, p1 + Vec3::Y * 1.5, Color::srgb(1.0, 0.3, 0.3));
+    match active.overlay_mode {
+        ScldOverlayMode::Hidden => {}
+        ScldOverlayMode::Spines => {
+            let Some(scld) = &active.scld else {
+                return;
+            };
+            for plane in &scld.planes {
+                let y_game = plane.path.first().map(|s| s.pos as f32).unwrap_or(0.0);
+                let p0 = Vec3::from(game_to_bevy_xyz(
+                    plane.xxx1 as f32,
+                    y_game,
+                    plane.yyy1 as f32,
+                ));
+                let p1 = Vec3::from(game_to_bevy_xyz(
+                    plane.xxx2 as f32,
+                    y_game,
+                    plane.yyy2 as f32,
+                ));
+                let color = if plane.ls != 0 || plane.le != 0 {
+                    Color::srgb(0.1, 0.95, 0.5)
+                } else {
+                    Color::srgb(1.0, 0.75, 0.1)
+                };
+                gizmos.line(p0, p1, color);
+            }
+        }
+        ScldOverlayMode::Surfaces => {
+            for seg in &active.cached_segments {
+                match *seg {
+                    ScldVisualSegment::Floor {
+                        p0, p1, sloped, ..
+                    } => {
+                        let a = Vec3::from(game_to_bevy_xyz(p0[0], p0[1], p0[2]));
+                        let b = Vec3::from(game_to_bevy_xyz(p1[0], p1[1], p1[2]));
+                        let color = if sloped {
+                            Color::srgb(0.1, 0.9, 1.0)
+                        } else {
+                            Color::srgb(0.15, 0.95, 0.35)
+                        };
+                        gizmos.line(a, b, color);
+                    }
+                    ScldVisualSegment::Ceiling { p0, p1, .. } => {
+                        let a = Vec3::from(game_to_bevy_xyz(p0[0], p0[1], p0[2]));
+                        let b = Vec3::from(game_to_bevy_xyz(p1[0], p1[1], p1[2]));
+                        gizmos.line(a, b, Color::srgb(0.85, 0.3, 0.95));
+                    }
+                    ScldVisualSegment::Wall {
+                        p0, p1, sloped, ..
+                    } => {
+                        let a = Vec3::from(game_to_bevy_xyz(p0[0], p0[1], p0[2]));
+                        let b = Vec3::from(game_to_bevy_xyz(p1[0], p1[1], p1[2]));
+                        let color = if sloped {
+                            Color::srgb(1.0, 0.55, 0.15)
+                        } else {
+                            Color::srgb(1.0, 0.2, 0.2)
+                        };
+                        gizmos.line(a, b, color);
+                    }
+                    ScldVisualSegment::Junction { pos, .. } => {
+                        let p = Vec3::from(game_to_bevy_xyz(pos[0], pos[1], pos[2]));
+                        gizmos.line(p, p + Vec3::Y * 2.2, Color::srgb(1.0, 0.95, 0.15));
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -289,13 +366,14 @@ fn update_hud_text(
     if let Ok(mut text) = q.get_single_mut() {
         let planes = active.scld.as_ref().map(|s| s.plane_count).unwrap_or(0);
         **text = format!(
-            "Tomba! 2 Bevy Engine | Area {} (meshes: {}, SCLD planes: {}) | Fixed tick (30Hz): {}\n\
-             [ / ]: cambiar area | G: mostrar/ocultar rieles SCLD ({}) | WASD+QE+Shift + ClickDer: camara",
+            "Tomba! 2 Bevy Engine | Area {} (meshes: {}, planos SCLD: {}, segmentos: {}) | Tick 30Hz: {}\n\
+             [ / ]: cambiar area | G: modo SCLD [{}] | WASD+QE+Shift + ClickDer: camara",
             active.chunk_label,
             active.level_count,
             planes,
+            active.cached_segments.len(),
             scratch.0.tick_counter,
-            if active.show_scld { "ON" } else { "OFF" }
+            active.overlay_mode.label(),
         );
     }
 }

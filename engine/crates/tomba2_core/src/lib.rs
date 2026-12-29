@@ -1,0 +1,10 @@
+//! Tomba! 2 deterministic core engine (zero GPU / platform dependencies).
+//!
+//! All data layouts, fixed-point constants, and algorithms in this crate are
+//! directly verified against `decomp/MAIN.c`, `decomp/overlays/*.c`, and the
+//! SQLite engine graph (`.zword/tomba2_graph.db`).
+
+pub mod actor;
+pub mod fixed;
+pub mod scld;
+pub mod state;

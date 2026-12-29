@@ -16,6 +16,9 @@ Base limpia de ingeniería inversa para **Tomba! 2: The Evil Swine Return** (USA
 
 ```text
 .
+├── engine/                  # Workspace Cargo (Rust + Bevy 0.15)
+│   ├── crates/tomba2_core/  # Lógica determinista 1:1 (Fixed-point, Actor pools, GameState, SCLD solver)
+│   └── crates/tomba2_app/   # Sustituto del motor en Bevy (FixedUpdate 30 Hz + TombaSet + visor de áreas/SCLD)
 ├── decomp/                  # Pseudocódigo C exportado por Zword v0.2.7
 │   ├── SCUS.c               # Ejecutable de arranque (SCUS_944.54 @ 0x80010000)
 │   ├── MAIN.c               # Motor principal (MAIN.EXE @ 0x80010000)
@@ -27,13 +30,15 @@ Base limpia de ingeniería inversa para **Tomba! 2: The Evil Swine Return** (USA
 │   ├── zword_decomp.py      # Pipeline completo de envoltura RAM + sweep Zword + export C
 │   ├── build_graph_db.py    # Construye el grafo SQLite (.zword/tomba2_graph.db) en ~2.7s
 │   ├── query_graph.py       # CLI de consultas (call graph, globales, offsets, FTS5, headers)
+│   ├── extract_assets.py    # Extractor headless en Python (Tomba2Edit -> assets/)
 │   ├── setup.py             # Extracción inicial del disco (.7z / ISO)
 │   └── extract_music.py     # Extracción de pistas CD-XA con jPSXdec
+├── assets/                  # (ignorado por git) Assets compilados (.glb, .png, .wav, .json)
 ├── Tomba2Edit/              # (ignorado por git) Referencia comunitaria Python + símbolos
 ├── rom/                     # (ignorado por git) Imagen original del juego y binarios extraídos
 ├── extracted_music/         # (ignorado por git) Música XA extraída
 ├── tools/zword/             # (ignorado por git) Binarios locales de Zword v0.2.7
-└── .zword/                  # (ignorado por git) Store local indexado de Zword
+└── .zword/                  # (ignorado por git) Store local indexado de Zword + SQLite graph
 ```
 
 ---
@@ -68,7 +73,16 @@ Base limpia de ingeniería inversa para **Tomba! 2: The Evil Swine Return** (USA
 4. Ejecuta el pipeline:
 
 ```bash
+# 1. Descompilar todos los binarios con Zword y construir el grafo SQLite
 python3 scripts/zword_decomp.py
+python3 scripts/build_graph_db.py
+
+# 2. Extraer y compilar todos los assets del disco (MDAT, SMST, ANMP, SCLD, SPRT, BGMP, fuentes, textos, SFX)
+python3 scripts/extract_assets.py
+
+# 3. Correr tests deterministas del núcleo y arrancar el motor Bevy
+cargo test --manifest-path engine/Cargo.toml -p tomba2_core
+cargo run --manifest-path engine/Cargo.toml -p tomba2_app
 ```
 
 Para consultas interactivas rápidas sobre el store local `.zword`:

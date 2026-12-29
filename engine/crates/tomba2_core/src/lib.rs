@@ -5,6 +5,8 @@
 //! SQLite engine graph (`.zword/tomba2_graph.db`).
 
 pub mod actor;
+pub mod camera;
 pub mod fixed;
+pub mod player;
 pub mod scld;
 pub mod state;

@@ -31,6 +31,7 @@ import contextlib
 import dataclasses
 import io
 import json
+import math
 import os
 import struct
 import sys
@@ -55,7 +56,7 @@ sys.modules["gui"] = _gui
 sys.modules["gui.i18n"] = _i18n
 
 from formats.archive import format_detect, repacker  # noqa: E402
-from formats.animation import anmp_parser  # noqa: E402
+from formats.animation import anmp_parser, sequences, skeleton_tree  # noqa: E402
 from formats.audio import sfx  # noqa: E402
 from formats.background import bgmp_parser, bgmp_render  # noqa: E402
 from formats.collision import scld_parser  # noqa: E402
@@ -140,6 +141,103 @@ def extract_fonts(cd_dir: str, out_dir: str, warnings: list) -> list:
             })
         except Exception as e:
             warnings.append(f"font {name}: {e}")
+    return exported
+
+
+def extract_tomba_rigged(
+    cd_dir: str,
+    chunks: list,
+    common_vram: bytes | None,
+    out_dir: str,
+    warnings: list,
+) -> list:
+    """Export Tomba's 17-bone rigged model with real 30fps ANMP clips from MAIN.EXE."""
+    exe_path = os.path.join(os.path.dirname(cd_dir), "MAIN.EXE")
+    dat_path = os.path.join(cd_dir, "TOMBA2.DAT")
+    if not (common_vram and os.path.isfile(exe_path) and os.path.isfile(dat_path)):
+        warnings.append("tomba_rigged: missing MAIN.EXE, TOMBA2.DAT, or common VRAM")
+        return []
+
+    with open(dat_path, "rb") as f:
+        t0, t1 = chunks[0]["trail_ranges"][0]
+        f.seek(t0)
+        md = smst_parser.parse_smst(f.read(t1 - t0), t0)
+
+        c1 = chunks[1]
+        s0 = c1["dat_start"] + c1["sdat_pointers"][4][1]
+        s1 = c1["dat_start"] + c1["sdat_pointers"][5][1]
+        f.seek(s0)
+        anmp = anmp_parser.parse_anmp(f.read(s1 - s0), s0)
+
+    exe_bytes = open(exe_path, "rb").read()
+    bank = sequences.tomba_bank([("MAIN.EXE", exe_bytes)], anmp, resource_id=4)
+    if bank is None:
+        warnings.append("tomba_rigged: could not resolve Tomba animation bank from MAIN.EXE")
+        return []
+
+    frames_by_id = {fr.index: fr for fr in anmp.frames}
+    tomba_dir = os.path.join(out_dir, "shared", "tomba")
+    os.makedirs(tomba_dir, exist_ok=True)
+
+    # Verified MAIN.EXE animation clip IDs (D_800A454C + f_UpdateTombaDefaultGroundAction / JumpAction)
+    clip_ids = {
+        "idle": 0x02,
+        "walk": 0x04,
+        "trot": 0x06,
+        "run": 0x08,
+        "jump": 0x14,
+        "fall": 0x15,
+        "skid": 0x6E,
+    }
+    # Tomba's 17-bone skeleton table in MAIN.EXE (RAM 0x800A3FA8, file offset 0x947A8)
+    tomba_bones = skeleton_tree.read_table(exe_bytes, skeleton_tree.exe_offset(0x800A3FA8), 17)
+    skip = set(range(len(tomba_bones), len(md.get("groups") or [])))
+    exported = []
+
+    for cname, cid in clip_ids.items():
+        try:
+            clip = bank.clips[cid]
+            clip_scales = sequences.scale_states(clip, frames_by_id)
+            baked = []
+            for tick in range(max(1, clip.duration)):
+                row, nxt, amount = clip.sample(tick)
+                first = frames_by_id[clip.steps[row].pose]
+                second = frames_by_id[clip.steps[nxt].pose] if nxt is not None else None
+                rotations, root, _ = anmp_parser.blend(first, second, amount)
+                scales = clip_scales[row]
+                baked.append(
+                    anmp_parser.Frame(
+                        index=tick,
+                        offset=first.offset,
+                        tag=first.tag,
+                        limbs=[tuple(v / math.tau * 4096 for v in r) for r in rotations],
+                        root=tuple(int(round(v)) & 0xFFF for v in root),
+                        scales=[tuple(v * 4096 for v in s) for s in scales],
+                    )
+                )
+            out_path = os.path.join(tomba_dir, f"tomba_{cname}.glb")
+            gltf_export.write_glb(
+                out_path,
+                md,
+                common_vram,
+                groups=md["groups"],
+                bones=tomba_bones,
+                frames=baked,
+                fps=30,
+                name=f"tomba_{cname}",
+                skip=skip,
+                flat_bones=False,
+            )
+            exported.append({
+                "name": cname,
+                "clip_id": cid,
+                "frames": len(baked),
+                "fps": 30,
+                "glb": os.path.relpath(out_path, out_dir),
+            })
+        except Exception as e:
+            warnings.append(f"tomba_rigged {cname} (0x{cid:02x}): {e}")
+
     return exported
 
 
@@ -392,6 +490,7 @@ def main():
     parser.add_argument("--areas", default=None, help="Comma-separated hex chunk indices (e.g. 01,03,04)")
     parser.add_argument("--skip-sfx", action="store_true")
     parser.add_argument("--skip-fonts", action="store_true")
+    parser.add_argument("--tomba-only", action="store_true", help="Only export rigged Tomba GLBs")
     args = parser.parse_args()
 
     t0 = time.time()
@@ -411,6 +510,13 @@ def main():
 
     # Decode resident common VRAM (chunk 01) once
     common_vram = build_area_vram(img_path, chunks, 1, None)
+
+    tomba_rigged_out = extract_tomba_rigged(cd_dir, chunks, common_vram, out_dir, warnings)
+    print(f"[TOMBA] exported {len(tomba_rigged_out)} rigged animation GLBs", flush=True)
+    if args.tomba_only:
+        if warnings:
+            print("Warnings:", warnings)
+        return
 
     fonts_out = [] if args.skip_fonts else extract_fonts(cd_dir, out_dir, warnings)
     print(f"[FONTS] exported {len(fonts_out)} font pages", flush=True)
@@ -541,6 +647,7 @@ def main():
         "sprite_pngs": sum(s["count"] for a in areas_manifest for s in a["sprites"]),
         "area_models_glb": sum(len(a["models"]) for a in areas_manifest),
         "shared_models_glb": len(shared_models),
+        "tomba_rigged_glb": len(tomba_rigged_out),
         "animations_json": sum(len(a["animations"]) for a in areas_manifest),
         "warnings": len(warnings),
     }
@@ -552,6 +659,7 @@ def main():
         "sfx": sfx_out,
         "texts": text_manifest,
         "shared_models": shared_models,
+        "tomba_rigged": tomba_rigged_out,
         "areas": areas_manifest,
         "warnings": warnings,
     }

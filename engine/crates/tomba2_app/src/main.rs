@@ -1,9 +1,11 @@
 mod manifest;
+mod player;
 mod schedule;
 mod world_viewer;
 
 use bevy::prelude::*;
 use manifest::AssetManifest;
+use player::TombaPlayerPlugin;
 use schedule::TombaRuntimePlugin;
 use std::path::PathBuf;
 use world_viewer::WorldViewerPlugin;
@@ -29,6 +31,6 @@ fn main() {
             ..default()
         }))
         .insert_resource(manifest)
-        .add_plugins((TombaRuntimePlugin, WorldViewerPlugin))
+        .add_plugins((TombaRuntimePlugin, WorldViewerPlugin, TombaPlayerPlugin))
         .run();
 }

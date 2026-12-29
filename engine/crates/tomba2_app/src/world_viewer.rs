@@ -1,7 +1,8 @@
 //! Loads real extracted Tomba! 2 areas (`.glb` MDAT geometry + `SCLD` 2.5D collision surfaces)
-//! into Bevy with live area switching, SCLD surface visualization, and a free debug camera.
+//! into Bevy with live area switching, SCLD surface visualization, and optional free debug camera.
 
 use crate::manifest::AssetManifest;
+use crate::player::{CameraMode, TombaPlayerRes};
 use crate::schedule::ScratchpadRes;
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::prelude::*;
@@ -12,62 +13,67 @@ use tomba2_core::scld::{collect_plane_visual_segments, ScldFile, ScldVisualSegme
 struct LoadedAreaMesh;
 
 #[derive(Component)]
-struct DebugFlyCamera {
-    yaw: f32,
-    pitch: f32,
+pub struct DebugFlyCamera {
+    pub yaw: f32,
+    pub pitch: f32,
 }
 
 #[derive(Component)]
 struct HudText;
 
+#[derive(Event)]
+pub struct AreaChangedEvent;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ScldOverlayMode {
+pub enum ScldOverlayMode {
+    Hidden,
     Surfaces,
     Spines,
-    Hidden,
 }
 
 impl ScldOverlayMode {
     fn next(self) -> Self {
         match self {
+            Self::Hidden => Self::Surfaces,
             Self::Surfaces => Self::Spines,
             Self::Spines => Self::Hidden,
-            Self::Hidden => Self::Surfaces,
         }
     }
 
     fn label(self) -> &'static str {
         match self {
-            Self::Surfaces => "SURFACES (suelos/rampas/paredes/cruces)",
-            Self::Spines => "SPINES (planos)",
             Self::Hidden => "OFF",
+            Self::Surfaces => "SURFACES",
+            Self::Spines => "SPINES",
         }
     }
 }
 
 #[derive(Resource)]
-struct ActiveAreaState {
-    area_index: usize,
-    chunk_label: String,
-    overlay_mode: ScldOverlayMode,
-    scld: Option<ScldFile>,
-    cached_segments: Vec<ScldVisualSegment>,
-    level_count: usize,
+pub struct ActiveAreaState {
+    pub area_index: usize,
+    pub chunk_label: String,
+    pub overlay_mode: ScldOverlayMode,
+    pub scld: Option<ScldFile>,
+    pub cached_segments: Vec<ScldVisualSegment>,
+    pub level_count: usize,
 }
 
 pub struct WorldViewerPlugin;
 
 impl Plugin for WorldViewerPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, setup_world).add_systems(
-            Update,
-            (
-                handle_area_switch_and_toggles,
-                debug_camera_controls,
-                draw_scld_gizmos,
-                update_hud_text,
-            ),
-        );
+        app.add_event::<AreaChangedEvent>()
+            .add_systems(Startup, setup_world)
+            .add_systems(
+                Update,
+                (
+                    handle_area_switch_and_toggles,
+                    debug_camera_controls,
+                    draw_scld_gizmos,
+                    update_hud_text,
+                ),
+            );
     }
 }
 
@@ -131,7 +137,7 @@ fn spawn_area(
     )
 }
 
-fn setup_world(
+pub fn setup_world(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
     manifest: Res<AssetManifest>,
@@ -145,7 +151,7 @@ fn setup_world(
     let (chunk_label, scld, cached_segments, level_count, focus) =
         spawn_area(&mut commands, &asset_server, &manifest, start_idx);
 
-    let cam_pos = focus + Vec3::new(18.0, 10.0, 18.0);
+    let cam_pos = focus + Vec3::new(14.0, 4.2, 0.0);
     let cam_tf = Transform::from_translation(cam_pos).looking_at(focus, Vec3::Y);
     let (yaw, pitch, _) = cam_tf.rotation.to_euler(EulerRot::YXZ);
 
@@ -168,7 +174,7 @@ fn setup_world(
     commands.insert_resource(ActiveAreaState {
         area_index: start_idx,
         chunk_label,
-        overlay_mode: ScldOverlayMode::Surfaces,
+        overlay_mode: ScldOverlayMode::Hidden,
         scld,
         cached_segments,
         level_count,
@@ -177,7 +183,7 @@ fn setup_world(
     commands.spawn((
         Text::new("Tomba! 2 Bevy Engine"),
         TextFont {
-            font_size: 16.0,
+            font_size: 15.0,
             ..default()
         },
         TextColor(Color::WHITE),
@@ -196,7 +202,9 @@ fn handle_area_switch_and_toggles(
     keys: Res<ButtonInput<KeyCode>>,
     asset_server: Res<AssetServer>,
     manifest: Res<AssetManifest>,
+    cam_mode: Res<CameraMode>,
     mut active: ResMut<ActiveAreaState>,
+    mut area_events: EventWriter<AreaChangedEvent>,
     existing: Query<Entity, With<LoadedAreaMesh>>,
     mut cam_q: Query<(&mut Transform, &mut DebugFlyCamera)>,
 ) {
@@ -230,25 +238,32 @@ fn handle_area_switch_and_toggles(
         active.scld = scld;
         active.cached_segments = cached_segments;
         active.level_count = level_count;
+        area_events.send(AreaChangedEvent);
 
-        if let Ok((mut tf, mut fly)) = cam_q.get_single_mut() {
-            let new_tf = Transform::from_translation(focus + Vec3::new(18.0, 10.0, 18.0))
-                .looking_at(focus, Vec3::Y);
-            let (yaw, pitch, _) = new_tf.rotation.to_euler(EulerRot::YXZ);
-            *tf = new_tf;
-            fly.yaw = yaw;
-            fly.pitch = pitch;
+        if *cam_mode == CameraMode::DebugFly {
+            if let Ok((mut tf, mut fly)) = cam_q.get_single_mut() {
+                let new_tf = Transform::from_translation(focus + Vec3::new(18.0, 10.0, 18.0))
+                    .looking_at(focus, Vec3::Y);
+                let (yaw, pitch, _) = new_tf.rotation.to_euler(EulerRot::YXZ);
+                *tf = new_tf;
+                fly.yaw = yaw;
+                fly.pitch = pitch;
+            }
         }
     }
 }
 
 fn debug_camera_controls(
     time: Res<Time>,
+    cam_mode: Res<CameraMode>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     mouse_motion: Res<AccumulatedMouseMotion>,
     mut q: Query<(&mut Transform, &mut DebugFlyCamera)>,
 ) {
+    if *cam_mode != CameraMode::DebugFly {
+        return;
+    }
     let Ok((mut tf, mut fly)) = q.get_single_mut() else {
         return;
     };
@@ -361,17 +376,30 @@ fn draw_scld_gizmos(active: Res<ActiveAreaState>, mut gizmos: Gizmos) {
 fn update_hud_text(
     active: Res<ActiveAreaState>,
     scratch: Res<ScratchpadRes>,
+    player: Res<TombaPlayerRes>,
+    cam_mode: Res<CameraMode>,
     mut q: Query<&mut Text, With<HudText>>,
 ) {
     if let Ok(mut text) = q.get_single_mut() {
         let planes = active.scld.as_ref().map(|s| s.plane_count).unwrap_or(0);
+        let t = &player.0;
+        let cam_label = match *cam_mode {
+            CameraMode::Rail25D => "RAIL 2.5D",
+            CameraMode::DebugFly => "FREE FLY",
+        };
         **text = format!(
-            "Tomba! 2 Bevy Engine | Area {} (meshes: {}, planos SCLD: {}, segmentos: {}) | Tick 30Hz: {}\n\
-             [ / ]: cambiar area | G: modo SCLD [{}] | WASD+QE+Shift + ClickDer: camara",
+            "Tomba! 2 Bevy | Area {} (planos: {}) | Plano #{} | Pos: ({}, {}, {}) | Vel: {} vy={} | Anim: {:?} | Cam: {} | Tick: {}\n\
+             A/D: correr | W/S: cruce 2.5D | Espacio/Z: saltar | Shift: dash | C: camara | V: voltear camara | G: SCLD [{}] | [/]: area",
             active.chunk_label,
-            active.level_count,
             planes,
-            active.cached_segments.len(),
+            t.actor.scld_plane,
+            t.actor.pos_x.int_part(),
+            t.actor.pos_y.int_part(),
+            t.actor.pos_z.int_part(),
+            t.speed,
+            t.vel_y,
+            t.anim,
+            cam_label,
             scratch.0.tick_counter,
             active.overlay_mode.label(),
         );

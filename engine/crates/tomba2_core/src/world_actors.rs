@@ -27,6 +27,7 @@ use std::path::Path;
 pub const HANDLER_PERSISTENT_CHEST: u32 = 0x8004_0558;
 pub const HANDLER_SECONDARY_PICKUP: u32 = 0x8004_C238;
 pub const HANDLER_PICKUP_MANAGER: u32 = 0x8004_CE14;
+pub const HANDLER_OVERWORLD_PICKUP: u32 = 0x8004_D8D8;
 pub const HANDLER_LINKED_PICKUP: u32 = 0x8007_0018;
 pub const HANDLER_AREA_SCRIPT_ACTOR: u32 = 0x8007_1A3C;
 pub const HANDLER_SIGNPOST: u32 = 0x8007_3CD8;
@@ -220,12 +221,20 @@ pub struct WorldActorsFile {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct WorldActorSpriteFrameDef {
+    pub png: String,
+    pub ticks: u16,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct WorldActorSpriteDef {
     pub png: String,
     pub width_units: f32,
     pub height_units: f32,
     pub origin_x_units: f32,
     pub origin_y_units: f32,
+    #[serde(default)]
+    pub frames: Vec<WorldActorSpriteFrameDef>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -233,6 +242,8 @@ pub struct WorldActorPickupDef {
     pub index: u16,
     pub pickup_type: u16,
     pub reward: u16,
+    #[serde(default)]
+    pub reward_name: String,
     pub bit: u16,
     pub plane: u8,
     pub behaviour: u16,
@@ -311,6 +322,7 @@ impl ActorArchetype {
             return Self::Chest;
         }
         if def.handler_u32 == HANDLER_SECONDARY_PICKUP
+            || def.handler_u32 == HANDLER_OVERWORLD_PICKUP
             || def.handler_u32 == HANDLER_LINKED_PICKUP
             || def.handler_u32 == HANDLER_PICKUP_MANAGER
         {
@@ -393,7 +405,11 @@ impl LiveWorldActor {
             (ActorArchetype::Pickup, Some(p)) => game.is_pickup_collected(area_id, p.bit),
             _ => false,
         };
-        let visible = !def.hidden && !def.dead && !def.discarded && !(archetype == ActorArchetype::Pickup && consumed);
+        let visible = !def.hidden
+            && !def.dead
+            && !def.discarded
+            && def.gated.is_none()
+            && !(archetype == ActorArchetype::Pickup && consumed);
         let pos = def.pos;
         let door_swing_dir = (def.slot & 1) as u8;
         Self {
@@ -993,8 +1009,8 @@ impl WorldActorManager {
     }
 }
 
-/// Applies reward grants mirroring `f_HandleLinkedItemPickup` (`0x80070018`):
-/// `slot 0/1` health, `slot 4/5/6/7` AP (100/200/500/1000), or item reward ID.
+/// Applies reward grants mirroring `f_HandleLinkedItemPickup` (`0x80070018`) & `REWARD_TABLE`:
+/// `0/1` health (+1/+2 hearts), `4..11` AP crystals (100..100,000 AP), or inventory item ID.
 fn grant_pickup_reward(def: &WorldActorDef, area_id: u8, game: &mut GameState) -> (u32, String) {
     if let Some(p) = &def.pickup {
         game.mark_pickup_collected(area_id, p.bit);
@@ -1003,18 +1019,34 @@ fn grant_pickup_reward(def: &WorldActorDef, area_id: u8, game: &mut GameState) -
             4 => 100,
             5 => 200,
             6 => 500,
-            7 => 1000,
-            _ => 100,
+            7 => 1_000,
+            8 => 5_000,
+            9 => 10_000,
+            10 => 20_000,
+            11 => 100_000,
+            _ => 0,
         };
-        game.grant_ap(ap);
-        game.add_item(rew as usize, 1);
-        return (ap, format!("Recompensa #0x{rew:02X}"));
+        if ap > 0 {
+            game.grant_ap(ap);
+        } else {
+            game.add_item(rew as usize, 1);
+        }
+        let label = if !p.reward_name.is_empty() {
+            p.reward_name.clone()
+        } else {
+            format!("Recompensa #0x{rew:02X}")
+        };
+        return (ap, label);
     }
     let ap = match def.slot {
         4 => 100,
         5 => 200,
         6 => 500,
-        7 => 1000,
+        7 => 1_000,
+        8 => 5_000,
+        9 => 10_000,
+        10 => 20_000,
+        11 => 100_000,
         _ => 100,
     };
     game.grant_ap(ap);
@@ -1145,7 +1177,7 @@ mod tests {
 
         let (opened0, total_chests) = mgr.chest_stats();
         assert_eq!(opened0, 0);
-        assert!(total_chests > 10);
+        assert_eq!(total_chests, 13, "Area 00 has exactly 13 exterior chests");
 
         // Place Tomba directly at the first chest and press E
         let chest_pos = mgr
@@ -1162,8 +1194,26 @@ mod tests {
         );
         mgr.step_tick(&mut player, &mut game, &bank, true);
         assert_eq!(game.chests_opened, 1);
-        assert!(game.ap >= 100);
         assert_eq!(mgr.chest_stats().0, 1);
+
+        // Place Tomba on an overworld AP crystal -> auto-collects and grants AP
+        let crystal_pos = mgr
+            .actors
+            .iter()
+            .find(|a| {
+                a.archetype == ActorArchetype::Pickup
+                    && a.def.pickup.as_ref().is_some_and(|p| p.reward == 4)
+            })
+            .expect("Area 00 should have 100 AP overworld crystals")
+            .pos;
+        player.actor.set_int_pos(
+            crystal_pos[0] as i16,
+            crystal_pos[1] as i16,
+            crystal_pos[2] as i16,
+        );
+        mgr.step_tick(&mut player, &mut game, &bank, false);
+        assert_eq!(game.pickups_collected, 1);
+        assert!(game.ap >= 100);
 
         // Place Tomba at the first signpost and press E -> real UTF-8 text banner
         let sign_pos = mgr

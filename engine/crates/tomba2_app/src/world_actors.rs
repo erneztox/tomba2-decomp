@@ -32,6 +32,10 @@ struct WorldActorEntity {
     is_billboard: bool,
     /// Vertical center shift in Bevy meters derived from SPRT `(origin_y - height/2)`.
     billboard_y_shift: f32,
+    /// Optional 30 Hz PS1 sprite animation sequence (`(texture, ticks)`).
+    sprite_frames: Vec<(Handle<Image>, u32)>,
+    sprite_total_ticks: u32,
+    material_handle: Option<Handle<StandardMaterial>>,
 }
 
 #[derive(Component)]
@@ -141,6 +145,9 @@ fn spawn_area_actors(
                     index: idx,
                     is_billboard: false,
                     billboard_y_shift: 0.0,
+                    sprite_frames: Vec::new(),
+                    sprite_total_ticks: 0,
+                    material_handle: None,
                 },
             ));
         } else if let Some(spr) = &actor.def.sprite {
@@ -148,8 +155,16 @@ fn spawn_area_actors(
             let h = (spr.height_units / GLTF_UNIT_SCALE).max(0.05);
             let y_shift = (spr.origin_y_units - spr.height_units * 0.5) / GLTF_UNIT_SCALE;
             let quad = meshes.add(Rectangle::new(w, h));
+            let base_tex: Handle<Image> = asset_server.load(spr.png.clone());
+            let mut sprite_frames = Vec::new();
+            let mut total_ticks = 0u32;
+            for fr in &spr.frames {
+                let t = (fr.ticks as u32).max(1);
+                sprite_frames.push((asset_server.load(fr.png.clone()), t));
+                total_ticks += t;
+            }
             let mat = materials.add(StandardMaterial {
-                base_color_texture: Some(asset_server.load(spr.png.clone())),
+                base_color_texture: Some(base_tex),
                 alpha_mode: AlphaMode::Mask(0.5),
                 unlit: true,
                 cull_mode: None,
@@ -157,13 +172,16 @@ fn spawn_area_actors(
             });
             commands.spawn((
                 Mesh3d(quad),
-                MeshMaterial3d(mat),
+                MeshMaterial3d(mat.clone()),
                 Transform::from_translation(bevy_pos + Vec3::Y * y_shift),
                 vis,
                 WorldActorEntity {
                     index: idx,
                     is_billboard: true,
                     billboard_y_shift: y_shift,
+                    sprite_frames,
+                    sprite_total_ticks: total_ticks,
+                    material_handle: Some(mat),
                 },
             ));
         }
@@ -335,6 +353,7 @@ fn step_world_actors(
 fn sync_world_actor_visuals(
     fixed_time: Res<Time<Fixed>>,
     world_actors: Res<WorldActorsRes>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
     cam_q: Query<&Transform, (With<DebugFlyCamera>, Without<WorldActorEntity>)>,
     mut q: Query<(&WorldActorEntity, &mut Transform, &mut Visibility)>,
 ) {
@@ -362,6 +381,21 @@ fn sync_world_actor_visuals(
                 let to_cam = Vec3::new(eye.x - pos.x, 0.0, eye.z - pos.z);
                 if to_cam.length_squared() > 1e-4 {
                     tf.look_to(-to_cam.normalize(), Vec3::Y);
+                }
+            }
+            // Advance real PS1 30 Hz sprite sequence (spinning AP crystals, swimming fish, etc.)
+            if marker.sprite_total_ticks > 0 && !marker.sprite_frames.is_empty() {
+                if let Some(mat_h) = &marker.material_handle {
+                    if let Some(mat) = materials.get_mut(mat_h) {
+                        let mut rem = actor.phase_ticks % marker.sprite_total_ticks;
+                        for (tex, ticks) in &marker.sprite_frames {
+                            if rem < *ticks {
+                                mat.base_color_texture = Some(tex.clone());
+                                break;
+                            }
+                            rem -= *ticks;
+                        }
+                    }
                 }
             }
         } else {

@@ -54,7 +54,7 @@ sys.modules["gui.i18n"] = _i18n
 from formats.archive import repacker  # noqa: E402
 from formats.images import img_codec  # noqa: E402
 from formats.models import gltf_export, smst_parser  # noqa: E402
-from formats.sprites import sprt_parser, sprt_render  # noqa: E402
+from formats.sprites import pickup_art, sprt_parser, sprt_render  # noqa: E402
 from game import actor_sim, placement  # noqa: E402
 from psx import vram as psx_vram  # noqa: E402
 
@@ -326,8 +326,14 @@ def extract_one_chunk(task: dict) -> dict:
 
         recs = placement.load_placements(ovl_path, exe_path, area_id)
         pickups = placement.load_pickups(ovl_path, exe_path)
+        chests_only = [p for p in pickups if p.chest]
+        overworld_pickups = [p for p in pickups if not p.chest]
         ovl_bytes = open(ovl_path, "rb").read()
         spawner = actor_sim.find_scene_spawner(ovl_bytes)
+        try:
+            reward_arts = pickup_art.reward_art(exe_path, overlay=ovl_bytes, area=area_id)
+        except Exception:
+            reward_arts = {}
 
         world = actor_sim.simulate(
             exe_path,
@@ -340,7 +346,7 @@ def extract_one_chunk(task: dict) -> dict:
             deg2psx,
             frames=16,
             spawner=spawner,
-            chests=pickups,
+            chests=chests_only,
             purified=purified,
             fast=True,
         )
@@ -360,6 +366,72 @@ def extract_one_chunk(task: dict) -> dict:
         sprite_by_sig = {}
         glbs_written = 0
         sprites_written = 0
+
+        def render_one_sprite(bank_id: int, frame_idx: int, clut_ov: int, units: float, stp: bool):
+            nonlocal sprites_written
+            skey = (bank_id, frame_idx, clut_ov, round(units, 4), bool(stp))
+            if skey in sprite_by_sig:
+                return sprite_by_sig[skey]
+            if bank_id not in sprt_cache:
+                raw = _read_world_file_bytes(world, bank_id, dat_path)
+                if raw:
+                    try:
+                        sprt_cache[bank_id] = sprt_parser.parse_sprt(raw)
+                    except Exception:
+                        sprt_cache[bank_id] = None
+                else:
+                    sprt_cache[bank_id] = None
+            sprt_bank = sprt_cache.get(bank_id)
+            meta = None
+            if sprt_bank and 0 <= frame_idx < len(sprt_bank.sprites):
+                sp = sprt_bank.sprites[frame_idx]
+                if sp.pieces:
+                    tkey = (clut_ov, bool(stp))
+                    if tkey not in tex_cache:
+                        tex_cache[tkey] = ClutOverrideTextures(area_vram, clut_ov, stp=bool(stp))
+                    try:
+                        img, ox, oy = sprt_render.render_sprite(sp, tex_cache[tkey])
+                        if img.width > 0 and img.height > 0:
+                            fname = f"s_{sprites_written:04d}.png"
+                            out_png = os.path.join(out_actors_dir, fname)
+                            img.save(out_png)
+                            meta = {
+                                "png": f"areas/area_{chunk_idx:02x}/actors/{fname}",
+                                "width_units": round(img.width * units, 2),
+                                "height_units": round(img.height * units, 2),
+                                "origin_x_units": round(ox * units, 2),
+                                "origin_y_units": round(oy * units, 2),
+                            }
+                            sprites_written += 1
+                    except Exception:
+                        meta = None
+            sprite_by_sig[skey] = meta
+            return meta
+
+        def render_sprite_sequence(bank_id: int, frame_ticks: list, clut_ov: int, units: float, stp: bool):
+            if not frame_ticks:
+                frame_ticks = [(0, 0)]
+            first_meta = render_one_sprite(bank_id, int(frame_ticks[0][0]), clut_ov, units, stp)
+            if first_meta is None:
+                return None
+            out = dict(first_meta)
+            if len(frame_ticks) > 1:
+                seq = []
+                for f_idx, ticks in frame_ticks:
+                    fm = render_one_sprite(bank_id, int(f_idx), clut_ov, units, stp)
+                    if fm is not None:
+                        seq.append({"png": fm["png"], "ticks": max(1, int(ticks))})
+                if len(seq) > 1:
+                    out["frames"] = seq
+            return out
+
+        def reward_label_for(reward_id: int) -> str:
+            if reward_id in pickup_art.GRANTS:
+                return str(pickup_art.GRANTS[reward_id])
+            art = reward_arts.get(reward_id)
+            if art is not None and art.name:
+                return str(art.name)
+            return f"Item #0x{reward_id:02X}"
 
         exported_actors = []
         for idx, actor in enumerate(world.actors):
@@ -420,67 +492,36 @@ def extract_one_chunk(task: dict) -> dict:
                 and not actor.discarded
             ):
                 bank_id = int(actor.sprite_bank)
-                frame_idx = int(actor.frames[0][0]) if actor.frames else 0
+                frame_ticks = list(actor.frames) if actor.frames else [(0, 0)]
                 clut_ov = int(getattr(actor, "sprite_clut", 0) or 0)
                 is_pickup = (
                     actor.pickup is not None
                     or handler in (actor_sim.SECONDARY_ITEM_HANDLER, 0x80070018)
                 )
                 units = PICKUP_SPRITE_UNITS if is_pickup else OBJECT_SPRITE_UNITS
-                skey = (bank_id, frame_idx, clut_ov, round(units, 4))
-                if skey in sprite_by_sig:
-                    sprite_meta = sprite_by_sig[skey]
-                else:
-                    if bank_id not in sprt_cache:
-                        raw = _read_world_file_bytes(world, bank_id, dat_path)
-                        if raw:
-                            try:
-                                sprt_cache[bank_id] = sprt_parser.parse_sprt(raw)
-                            except Exception:
-                                sprt_cache[bank_id] = None
-                        else:
-                            sprt_cache[bank_id] = None
-                    sprt_bank = sprt_cache.get(bank_id)
-                    if sprt_bank and 0 <= frame_idx < len(sprt_bank.sprites):
-                        sp = sprt_bank.sprites[frame_idx]
-                        if sp.pieces:
-                            if clut_ov not in tex_cache:
-                                tex_cache[clut_ov] = ClutOverrideTextures(
-                                    area_vram, clut_ov, stp=bool(actor.sprite_semi)
-                                )
-                            try:
-                                img, ox, oy = sprt_render.render_sprite(sp, tex_cache[clut_ov])
-                                if img.width > 0 and img.height > 0:
-                                    fname = f"s_{sprites_written:04d}.png"
-                                    out_png = os.path.join(out_actors_dir, fname)
-                                    img.save(out_png)
-                                    sprite_meta = {
-                                        "png": f"areas/area_{chunk_idx:02x}/actors/{fname}",
-                                        "width_units": round(img.width * units, 2),
-                                        "height_units": round(img.height * units, 2),
-                                        "origin_x_units": round(ox * units, 2),
-                                        "origin_y_units": round(oy * units, 2),
-                                    }
-                                    sprite_by_sig[skey] = sprite_meta
-                                    sprites_written += 1
-                            except Exception:
-                                sprite_by_sig[skey] = None
-                    else:
-                        sprite_by_sig[skey] = None
+                sprite_meta = render_sprite_sequence(
+                    bank_id, frame_ticks, clut_ov, units, bool(actor.sprite_semi)
+                )
 
+            scene_id = actor.scene
             pickup_meta = None
             if actor.pickup is not None:
                 p = actor.pickup
+                is_chest = bool(p.chest)
+                if is_chest and (p.type & 0x80) != 0 and (p.persist & 0x7F) != 0 and scene_id is None:
+                    scene_id = int(p.persist & 0x7F)
+                rew_id = int(p.contents if is_chest else (p.reward & 0x7F))
                 pickup_meta = {
                     "index": int(p.index),
                     "pickup_type": int(p.type),
-                    "reward": int(p.reward),
+                    "reward": rew_id,
+                    "reward_name": reward_label_for(rew_id),
                     "bit": int(p.bit),
                     "plane": int(p.plane),
                     "behaviour": int(p.behaviour),
                     "config": int(p.config),
-                    "persist": bool(p.persist),
-                    "is_chest": handler == actor_sim.CHEST_HANDLER or int(p.type) in (0, 1, 2, 3, 4),
+                    "persist": bool(p.apple),
+                    "is_chest": is_chest,
                 }
 
             rec_meta = None
@@ -514,7 +555,7 @@ def extract_one_chunk(task: dict) -> dict:
                     "object_flags": obj_flags,
                     "scld_plane": scld_plane,
                     "reward": int(actor.reward),
-                    "scene": actor.scene,
+                    "scene": scene_id,
                     "pos": pos,
                     "turn": turn,
                     "cylinder": [int(cyl_r), int(cyl_y_off), int(cyl_h)],
@@ -526,6 +567,73 @@ def extract_one_chunk(task: dict) -> dict:
                     "pickup": pickup_meta,
                     "placement": rec_meta,
                     "glb": glb_rel,
+                    "sprite": sprite_meta,
+                }
+            )
+
+        # Export all non-chest overworld pickups (AP crystals, apples, hearts, items)
+        # from `f_SpawnPersistentPickupPlacementTable` (`alloc == 5`, `not p.chest`)
+        # using MAIN.EXE's exact `REWARD_TABLE` (`0x800A29CC`) + `SEQUENCE_TABLE` (`0x80017334`).
+        for p in overworld_pickups:
+            rew_id = int(p.reward & 0x7F)
+            art = reward_arts.get(rew_id)
+            sprite_meta = None
+            cyl_r, cyl_y_off, cyl_h = 36, 30, 60
+            if art is not None:
+                bank_id = pickup_art.AREA_BANK_FILE if art.clut == pickup_art.AREA_BANK else 0
+                clut_ov = 0 if art.clut in (pickup_art.OWN_PALETTE, pickup_art.AREA_BANK) else int(art.clut)
+                frame_ticks = [(f.frame, f.ticks) for f in art.frames] if art.frames else [(0, 0)]
+                sprite_meta = render_sprite_sequence(
+                    bank_id,
+                    frame_ticks,
+                    clut_ov,
+                    PICKUP_SPRITE_UNITS,
+                    bool(getattr(art, "semi_transparent", False)),
+                )
+                cyl_r = max(int(art.width), 32)
+                cyl_y_off = max(int(art.height), 24)
+                cyl_h = max(int(art.height) * 2, 48)
+
+            scene_id = None
+            if (p.type & 0x80) != 0 and (p.persist & 0x7F) != 0:
+                scene_id = int(p.persist & 0x7F)
+
+            exported_actors.append(
+                {
+                    "id": len(exported_actors),
+                    "address": f"0x{p.offset:08x}",
+                    "handler": "0x8004d8d8",
+                    "handler_u32": 0x8004D8D8,
+                    "handler_name": "f_HandleOverworldItemPickup",
+                    "pool": 0,
+                    "kind": int(p.type),
+                    "slot": rew_id,
+                    "object_flags": 0,
+                    "scld_plane": int(p.plane),
+                    "reward": rew_id,
+                    "scene": scene_id,
+                    "pos": [float(p.x), float(p.y), float(p.z)],
+                    "turn": [0, 0, 0],
+                    "cylinder": [cyl_r, cyl_y_off, cyl_h],
+                    "hidden": False,
+                    "dead": False,
+                    "discarded": False,
+                    "gated": None,
+                    "signpost_msg_id": None,
+                    "pickup": {
+                        "index": int(p.index),
+                        "pickup_type": int(p.type),
+                        "reward": rew_id,
+                        "reward_name": reward_label_for(rew_id),
+                        "bit": int(p.bit),
+                        "plane": int(p.plane),
+                        "behaviour": int(p.behaviour),
+                        "config": int(p.config),
+                        "persist": bool(p.apple),
+                        "is_chest": False,
+                    },
+                    "placement": None,
+                    "glb": None,
                     "sprite": sprite_meta,
                 }
             )

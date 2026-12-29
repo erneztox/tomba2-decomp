@@ -11,6 +11,9 @@
 use crate::scld::{ps1_rcos, ps1_rsin};
 use crate::world_actors::CylinderHitbox;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_PROJECTILE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Exact charge duration in 30 Hz ticks (`func_80055704`: `++t[0xBF] >= 0x15`).
 pub const WEAPON_CHARGE_TICKS: u8 = 0x15;
@@ -35,28 +38,28 @@ pub enum WeaponKind {
     #[default]
     Blackjack = 0,
     Grapple = 1,
-    SteelGrapple = 2,
+    DokaPin = 2,
     Boomerang = 3,
     IceBoomerang = 4,
-    FireBoomerang = 5,
+    GlacierBoomerang = 5,
     Hammer = 6,
-    DokaHammer = 7,
+    FireHammer = 7,
     TorchHammer = 8,
-    PigBagWeapon = 9,
+    PigBall = 9,
 }
 
 impl WeaponKind {
     pub const ALL: [WeaponKind; 10] = [
         Self::Blackjack,
         Self::Grapple,
-        Self::SteelGrapple,
+        Self::DokaPin,
         Self::Boomerang,
         Self::IceBoomerang,
-        Self::FireBoomerang,
+        Self::GlacierBoomerang,
         Self::Hammer,
-        Self::DokaHammer,
+        Self::FireHammer,
         Self::TorchHammer,
-        Self::PigBagWeapon,
+        Self::PigBall,
     ];
 
     pub fn from_u8(v: u8) -> Self {
@@ -75,40 +78,64 @@ impl WeaponKind {
         match self {
             Self::Blackjack => "Blackjack",
             Self::Grapple => "Grapple",
-            Self::SteelGrapple => "Steel Grapple",
+            Self::DokaPin => "Doka Pin",
             Self::Boomerang => "Boomerang",
             Self::IceBoomerang => "Ice Boomerang",
-            Self::FireBoomerang => "Fire Boomerang",
+            Self::GlacierBoomerang => "Glacier Boomerang",
             Self::Hammer => "Hammer",
-            Self::DokaHammer => "Doka Hammer",
+            Self::FireHammer => "Fire Hammer",
             Self::TorchHammer => "Torch Hammer",
-            Self::PigBagWeapon => "Magic Blast",
+            Self::PigBall => "Pig Ball",
         }
+    }
+
+    /// Relative asset path under `assets/` extracted by `scripts/extract_equipment.py`.
+    pub fn asset_path(self) -> &'static str {
+        match self {
+            Self::Blackjack => "shared/weapons/weapon_00_blackjack.png",
+            Self::Grapple => "shared/weapons/weapon_01_grapple.glb",
+            Self::DokaPin => "shared/weapons/weapon_02_doka_pin.glb",
+            Self::Boomerang => "shared/weapons/weapon_03_boomerang.glb",
+            Self::IceBoomerang => "shared/weapons/weapon_04_ice_boomerang.glb",
+            Self::GlacierBoomerang => "shared/weapons/weapon_05_glacier_boomerang.glb",
+            Self::Hammer => "shared/weapons/weapon_06_hammer.glb",
+            Self::FireHammer => "shared/weapons/weapon_07_fire_hammer.glb",
+            Self::TorchHammer => "shared/weapons/weapon_08_torch_hammer.glb",
+            Self::PigBall => "shared/weapons/weapon_09_pig_ball.png",
+        }
+    }
+
+    #[inline]
+    pub fn is_sprite_asset(self) -> bool {
+        matches!(self, Self::Blackjack | Self::PigBall)
     }
 
     /// True for heavy weapons (`func_800535D4(a) - 7 < 3`, i.e., `weapon_id` 6, 7, 8).
     #[inline]
     pub fn is_heavy(self) -> bool {
-        matches!(self, Self::Hammer | Self::DokaHammer | Self::TorchHammer)
+        matches!(self, Self::Hammer | Self::FireHammer | Self::TorchHammer)
     }
 
     /// True for grapple weapons (`(u8)(a[0x6C] - 1) < 2`, i.e., `weapon_id` 1 or 2).
     #[inline]
     pub fn is_grapple(self) -> bool {
-        matches!(self, Self::Grapple | Self::SteelGrapple)
+        matches!(self, Self::Grapple | Self::DokaPin)
     }
 
     /// True for boomerang weapons (`3..=5`).
     #[inline]
     pub fn is_boomerang(self) -> bool {
-        matches!(self, Self::Boomerang | Self::IceBoomerang | Self::FireBoomerang)
+        matches!(
+            self,
+            Self::Boomerang | Self::IceBoomerang | Self::GlacierBoomerang
+        )
     }
 
     /// Maximum simultaneous projectiles allowed (`f_CanTombaStartAttack 0x800535e0`).
     #[inline]
     pub fn max_active_projectiles(self) -> usize {
         match self {
-            Self::FireBoomerang => 2,
+            Self::GlacierBoomerang => 2,
             _ => 1,
         }
     }
@@ -143,34 +170,47 @@ impl WeaponKind {
     }
 }
 
-/// Verified Tomba suits from `f_ApplyTombaClothesAppearanceAndPhysics` (`0x80067ef4`).
+/// All 11 verified Tomba costume models from `f_ApplyTombaClothesAppearanceAndPhysics` (`0x80067ef4`)
+/// and `TOMBA2.DAT` Chunk 0 `trail_ranges[0..10]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ClothesKind {
     #[default]
     Normal,
-    /// `0x6F = 15`, `0x17E = 0x0041` (bit `0x40` = glide/flap in air!)
-    SquirrelSuit,
-    /// `0x6F = 17`, `0x17E = 0x010A` (bit `0x100` = swim in water!)
-    Swimsuit,
-    /// `0x6F = 14`, `0x17E = 0x0022` (bit `0x20` = pig suit)
+    /// `0x6F = 15`, `0x17E = 0x0041` -> `trail[1]` (glide/flap in air!)
+    SquirrelClothes,
+    /// `0x6F = 14`, `0x17E = 0x0022` -> `trail[2]` (Bird Clothes bounce dive!)
+    BirdClothes,
+    /// `0x6F = 16`, `0x17E = 0x0083` -> `trail[3]` (Pig Suit)
     PigSuit,
-    /// `0x6F = 16`, `0x17E = 0x0083` (bit `0x80` = fire resistance)
-    FireSuit,
-    /// `0x6F = 21`, `0x17E = 0x2007` (bit `0x2000` = Evil Pig Robe magic power `action_state = 27`!)
-    EvilPigRobe,
-    /// `0x6F = 108`, `0x17E = 0x0209` (bit `0x200` = bird/feather bounce)
-    BirdSuit,
+    /// `0x6F = 17`, `0x17E = 0x010A` -> `trail[10]` (Swimming Pig Suit — swim in water!)
+    SwimmingPigSuit,
+    /// `0x6F = 18`, `0x17E = 0x0404` -> `trail[4]`
+    EvilFlamePigRobe,
+    /// `0x6F = 19`, `0x17E = 0x0805` -> `trail[5]`
+    EvilIcePigRobe,
+    /// `0x6F = 20`, `0x17E = 0x1006` -> `trail[6]`
+    EvilGhostPigRobe,
+    /// `0x6F = 21`, `0x17E = 0x2007` -> `trail[7]`
+    EvilEarthPigRobe,
+    /// `0x6F = 22`, `0x17E = 0x4008` -> `trail[8]`
+    EvilWaterPigRobe,
+    /// `0x6F = 108`, `0x17E = 0x0209` -> `trail[9]` (Clear Fruit — invisible limbs!)
+    ClearFruit,
 }
 
 impl ClothesKind {
-    pub const ALL: [ClothesKind; 7] = [
+    pub const ALL: [ClothesKind; 11] = [
         Self::Normal,
-        Self::SquirrelSuit,
-        Self::Swimsuit,
+        Self::SquirrelClothes,
+        Self::BirdClothes,
         Self::PigSuit,
-        Self::FireSuit,
-        Self::EvilPigRobe,
-        Self::BirdSuit,
+        Self::SwimmingPigSuit,
+        Self::EvilFlamePigRobe,
+        Self::EvilIcePigRobe,
+        Self::EvilGhostPigRobe,
+        Self::EvilEarthPigRobe,
+        Self::EvilWaterPigRobe,
+        Self::ClearFruit,
     ];
 
     pub fn next(self) -> Self {
@@ -178,48 +218,88 @@ impl ClothesKind {
         Self::ALL[(idx + 1) % Self::ALL.len()]
     }
 
+    pub fn prev(self) -> Self {
+        let idx = Self::ALL.iter().position(|&c| c == self).unwrap_or(0);
+        Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+
     pub fn display_name(self) -> &'static str {
         match self {
             Self::Normal => "Normal",
-            Self::SquirrelSuit => "Ardilla (Planear)",
-            Self::Swimsuit => "Traje de Agua (Nadar)",
-            Self::PigSuit => "Traje de Cerdo",
-            Self::FireSuit => "Traje de Fuego",
-            Self::EvilPigRobe => "Capa Cerdo Malvado",
-            Self::BirdSuit => "Traje de Pajaro",
+            Self::SquirrelClothes => "Squirrel Clothes",
+            Self::BirdClothes => "Bird Clothes",
+            Self::PigSuit => "Pig Suit",
+            Self::SwimmingPigSuit => "Swimming Pig Suit",
+            Self::EvilFlamePigRobe => "Evil Flame Pig Robe",
+            Self::EvilIcePigRobe => "Evil Ice Pig Robe",
+            Self::EvilGhostPigRobe => "Evil Ghost Pig Robe",
+            Self::EvilEarthPigRobe => "Evil Earth Pig Robe",
+            Self::EvilWaterPigRobe => "Evil Water Pig Robe",
+            Self::ClearFruit => "Clear Fruit (Invisible)",
         }
     }
 
-    /// Exact `Actor +0x6F` ID from `f_ApplyTombaClothesAppearanceAndPhysics`.
+    /// Exact `Actor +0x6F` item ID from `f_ApplyTombaClothesAppearanceAndPhysics`.
     pub fn clothes_id(self) -> u8 {
         match self {
             Self::Normal => 0,
-            Self::SquirrelSuit => 15,
-            Self::Swimsuit => 17,
-            Self::PigSuit => 14,
-            Self::FireSuit => 16,
-            Self::EvilPigRobe => 21,
-            Self::BirdSuit => 108,
+            Self::BirdClothes => 14,
+            Self::SquirrelClothes => 15,
+            Self::PigSuit => 16,
+            Self::SwimmingPigSuit => 17,
+            Self::EvilFlamePigRobe => 18,
+            Self::EvilIcePigRobe => 19,
+            Self::EvilGhostPigRobe => 20,
+            Self::EvilEarthPigRobe => 21,
+            Self::EvilWaterPigRobe => 22,
+            Self::ClearFruit => 108,
         }
     }
 
-    /// Exact `Actor +0x17E` physics bitfield from `f_ApplyTombaClothesAppearanceAndPhysics`.
+    /// Exact `Actor +0x17E` physics bitfield from `f_ApplyTombaClothesAppearanceAndPhysics` (`0x80067ef4`).
     pub fn physics_bits(self) -> u16 {
         match self {
             Self::Normal => 0x0010,
-            Self::SquirrelSuit => 0x0041,
-            Self::Swimsuit => 0x010A,
-            Self::PigSuit => 0x0022,
-            Self::FireSuit => 0x0083,
-            Self::EvilPigRobe => 0x2007,
-            Self::BirdSuit => 0x0209,
+            Self::SquirrelClothes => 0x0041,
+            Self::BirdClothes => 0x0022,
+            Self::PigSuit => 0x0083,
+            Self::EvilFlamePigRobe => 0x0404,
+            Self::EvilIcePigRobe => 0x0805,
+            Self::EvilGhostPigRobe => 0x1006,
+            Self::EvilEarthPigRobe => 0x2007,
+            Self::EvilWaterPigRobe => 0x4008,
+            Self::ClearFruit => 0x0209,
+            Self::SwimmingPigSuit => 0x010A,
         }
+    }
+
+    /// Exact `trail_ranges` costume model slot (`0..=10`) = `physics_bits() & 0x0F`.
+    #[inline]
+    pub fn suit_model_index(self) -> u8 {
+        (self.physics_bits() & 0x0F) as u8
+    }
+
+    /// Rigged `.glb` path under `assets/` for `(suit, pants_tier)` (`0..=2`).
+    pub fn rigged_glb_path(self, pants_tier: u8) -> String {
+        let s = self.suit_model_index();
+        let p = pants_tier.min(2);
+        format!("shared/tomba/suit_{s:02}_pants_{p}.glb")
+    }
+}
+
+/// Official pants names from `MAIN.EXE` `ITEM_TABLE` (`items 10..12`).
+pub fn pants_display_name(tier: u8) -> &'static str {
+    match tier {
+        0 => "Green Pants",
+        1 => "Fast Pants",
+        _ => "Turbo Pants",
     }
 }
 
 /// Active weapon swing / projectile runtime state (runs at 30 Hz alongside Tomba).
 #[derive(Debug, Clone)]
 pub struct ActiveWeaponProjectile {
+    pub id: u64,
     pub weapon: WeaponKind,
     pub charged: bool,
     /// `0` = outbound/swinging, `1` = returning/retracting, `2` = latched (grapple)
@@ -262,21 +342,22 @@ impl ActiveWeaponProjectile {
 
         let (speed, max_ticks, radius) = match weapon {
             WeaponKind::Blackjack => (0.0, if charged { 16 } else { 12 }, if charged { 95 } else { 65 }),
-            WeaponKind::Grapple | WeaponKind::SteelGrapple => {
-                let spd = if weapon == WeaponKind::SteelGrapple { 68.0 } else { 56.0 };
+            WeaponKind::Grapple | WeaponKind::DokaPin => {
+                let spd = if weapon == WeaponKind::DokaPin { 68.0 } else { 56.0 };
                 (if charged { spd * 1.2 } else { spd }, if charged { 22 } else { 18 }, 55)
             }
-            WeaponKind::Boomerang | WeaponKind::IceBoomerang | WeaponKind::FireBoomerang => {
+            WeaponKind::Boomerang | WeaponKind::IceBoomerang | WeaponKind::GlacierBoomerang => {
                 let spd = if charged { 66.0 } else { 52.0 };
                 (spd, if charged { 38 } else { 30 }, if charged { 80 } else { 60 })
             }
-            WeaponKind::Hammer | WeaponKind::DokaHammer | WeaponKind::TorchHammer => {
+            WeaponKind::Hammer | WeaponKind::FireHammer | WeaponKind::TorchHammer => {
                 (0.0, if charged { 18 } else { 14 }, if charged { 115 } else { 85 })
             }
-            WeaponKind::PigBagWeapon => (46.0, 26, 90),
+            WeaponKind::PigBall => (46.0, 26, 90),
         };
 
         Self {
+            id: NEXT_PROJECTILE_ID.fetch_add(1, Ordering::Relaxed),
             weapon,
             charged,
             phase: 0,
@@ -332,7 +413,7 @@ impl ActiveWeaponProjectile {
                     self.alive = false;
                 }
             }
-            WeaponKind::Hammer | WeaponKind::DokaHammer | WeaponKind::TorchHammer => {
+            WeaponKind::Hammer | WeaponKind::FireHammer | WeaponKind::TorchHammer => {
                 // Overhead-to-ground arc (`f_InitializeHeavyWeaponSwing` `0x400 -> 0xC00`)
                 let frac = (self.ticks as f32 / self.max_ticks.max(1) as f32).clamp(0.0, 1.0);
                 let reach = if self.charged { 155.0 } else { 115.0 };
@@ -347,7 +428,7 @@ impl ActiveWeaponProjectile {
                     self.alive = false;
                 }
             }
-            WeaponKind::Grapple | WeaponKind::SteelGrapple => {
+            WeaponKind::Grapple | WeaponKind::DokaPin => {
                 let half = self.max_ticks / 2;
                 if self.phase == 0 {
                     self.pos[0] += self.vel[0];
@@ -372,7 +453,7 @@ impl ActiveWeaponProjectile {
                     }
                 }
             }
-            WeaponKind::Boomerang | WeaponKind::IceBoomerang | WeaponKind::FireBoomerang => {
+            WeaponKind::Boomerang | WeaponKind::IceBoomerang | WeaponKind::GlacierBoomerang => {
                 // Outbound decelerating flight -> automatic return homing to Tomba's hand
                 self.orbit_angle_4096 = self.orbit_angle_4096.wrapping_add(0x280) & 0xFFF;
                 let half = self.max_ticks / 2;
@@ -399,7 +480,7 @@ impl ActiveWeaponProjectile {
                     }
                 }
             }
-            WeaponKind::PigBagWeapon => {
+            WeaponKind::PigBall => {
                 self.orbit_angle_4096 = self.orbit_angle_4096.wrapping_add(0x180) & 0xFFF;
                 self.pos[0] += self.vel[0];
                 self.pos[1] += self.vel[1];
@@ -445,7 +526,7 @@ mod tests {
         assert_eq!(WeaponKind::Boomerang.select_anim(true, false, 0, false), 0x44);
         assert_eq!(WeaponKind::Boomerang.select_anim(true, true, 1, true), 0x4D);
         assert_eq!(WeaponKind::Hammer.select_anim(false, false, 0, false), 0x99);
-        assert_eq!(WeaponKind::DokaHammer.select_anim(true, true, 0, true), 0x9E);
+        assert_eq!(WeaponKind::FireHammer.select_anim(true, true, 0, true), 0x9E);
     }
 
     #[test]
@@ -473,8 +554,34 @@ mod tests {
 
     #[test]
     fn clothes_physics_bits_match_main_exe() {
-        assert_eq!(ClothesKind::SquirrelSuit.physics_bits() & 0x40, 0x40);
-        assert_eq!(ClothesKind::Swimsuit.physics_bits() & 0x100, 0x100);
-        assert_eq!(ClothesKind::EvilPigRobe.physics_bits() & 0x2000, 0x2000);
+        assert_eq!(ClothesKind::SquirrelClothes.physics_bits() & 0x40, 0x40);
+        assert_eq!(ClothesKind::SwimmingPigSuit.physics_bits() & 0x100, 0x100);
+        assert_eq!(ClothesKind::EvilEarthPigRobe.physics_bits() & 0x2000, 0x2000);
+        assert_eq!(ClothesKind::SwimmingPigSuit.suit_model_index(), 10);
+        assert_eq!(ClothesKind::ClearFruit.suit_model_index(), 9);
+    }
+
+    #[test]
+    fn all_33_suit_pants_glbs_and_10_weapon_assets_exist_on_disk() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../assets");
+        if !root.join("shared/tomba").is_dir() {
+            return;
+        }
+        for suit in ClothesKind::ALL {
+            for pants in 0..=2 {
+                let rel = suit.rigged_glb_path(pants);
+                assert!(
+                    root.join(&rel).is_file(),
+                    "Missing rigged costume asset: {rel}"
+                );
+            }
+        }
+        for weapon in WeaponKind::ALL {
+            let rel = weapon.asset_path();
+            assert!(
+                root.join(rel).is_file(),
+                "Missing weapon asset: {rel}"
+            );
+        }
     }
 }

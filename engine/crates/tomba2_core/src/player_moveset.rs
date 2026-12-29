@@ -67,33 +67,33 @@ impl TombaPlayer {
         self.extra.appearance_and_physics = mini_bit | clothes.physics_bits();
     }
 
-    /// Equips pants tier (`0..=3`, `Actor +0x6D`, `PANTS_TABLE`).
+    /// Equips pants tier (`0..=2`, `Actor +0x6D`, `MAIN.EXE` `Green/Fast/Turbo Pants`).
     pub fn set_pants(&mut self, tier: u8) {
-        self.extra.equipped_pants = tier.min(3);
+        self.extra.equipped_pants = tier.min(2);
     }
 
-    /// True if Tomba is wearing the Swimsuit (`bit 0x100` in `+0x17E`).
+    /// True if Tomba is wearing the Swimming Pig Suit (`bit 0x100` in `+0x17E`).
     #[inline]
     pub fn can_swim(&self) -> bool {
         (self.extra.appearance_and_physics & 0x0100) != 0
     }
 
-    /// True if Tomba is wearing the Squirrel Suit (`bit 0x40` in `+0x17E`).
+    /// True if Tomba is wearing the Squirrel Clothes (`bit 0x40` in `+0x17E`).
     #[inline]
     pub fn can_glide(&self) -> bool {
         (self.extra.appearance_and_physics & 0x0040) != 0
     }
 
-    /// True if Tomba is wearing the Evil Pig Robe (`bit 0x2000` in `+0x17E`).
+    /// True if Tomba is wearing any of the 5 Evil Pig Robes (`bits 0x7C00` in `+0x17E`).
     #[inline]
     pub fn has_evil_pig_robe(&self) -> bool {
-        (self.extra.appearance_and_physics & 0x2000) != 0
+        (self.extra.appearance_and_physics & 0x7C00) != 0
     }
 
-    /// True if Tomba is wearing the Bird Suit (`bit 0x200` in `+0x17E`).
+    /// True if Tomba is wearing Bird Clothes (`bit 0x20` in `+0x17E`).
     #[inline]
     pub fn has_bird_suit(&self) -> bool {
-        (self.extra.appearance_and_physics & 0x0200) != 0
+        (self.extra.appearance_and_physics & 0x0020) != 0
     }
 
     /// True while Tomba has invulnerability frames (`damage_recovery_timer > 0`).
@@ -292,13 +292,22 @@ impl TombaPlayer {
             return true;
         }
 
-        // Weapon attack (`J` / `X` / Click): immediate swing or hold to charge
+        // Weapon attack (`J` / `X` / Click): immediate swing or hold to charge.
+        // CRITICAL `MAIN.EXE` rule: when already airborne (`in_air == true`), NEVER reset
+        // `self.air_state` to 0 — `air_state == 0` triggers a fresh ground jump launch impulse
+        // in `f_UpdateTombaAirborneMotion`! Preserve the current ascent/descent `air_state` & `dir_y`.
         if input.attack_just_pressed && self.can_start_attack() {
             self.attack_charge_ticks = 0;
             self.attack_charged = false;
             self.attack_aim_dir = input.move_y;
             self.sub_state = 0;
-            self.air_state = 0;
+            if in_air {
+                if self.air_state == 0 {
+                    self.air_state = if self.dir_y < 0 { 1 } else { 2 };
+                }
+            } else {
+                self.air_state = 0;
+            }
             self.action_state = if in_water {
                 50
             } else if in_air {
@@ -768,9 +777,12 @@ impl TombaPlayer {
                     self.anim.advance(b);
                 }
                 if input.jump_just_pressed || input.attack_just_pressed || input.grab_just_pressed {
-                    self.sub_state = 3; // Leap/windup to throw
+                    // Exact `MAIN.EXE 0x8005b63c` line 59: mid-air throw zeroes `dir_y` (`a+0x4A = 0`),
+                    // does NOT re-jump upward!
+                    self.sub_state = 3;
                     self.airborne_phase = 1;
-                    self.dir_y = -0x2800;
+                    self.air_state = 1;
+                    self.dir_y = 0;
                 } else if self.actor.has_ground_contact != 0 {
                     self.dir_y = 0;
                     self.sub_state = 2;
@@ -869,9 +881,10 @@ impl TombaPlayer {
                     if let Some(b) = bank {
                         self.anim.set_if_changed(b, 0x26, 0);
                     }
+                    // Exact `MAIN.EXE 0x8005b63c` line 246: `dir_y = 0`, `air_state = 1` (no extra upward jump!)
                     self.airborne_phase = 1;
                     self.actor.has_ground_contact = 0;
-                    self.dir_y = -0x1800;
+                    self.dir_y = 0;
                     self.air_state = 1;
                     self.pitch_4096 = 0x20;
                     self.sub_state = 7;
@@ -1958,7 +1971,7 @@ mod tests {
         tomba.spawn_on_scld(&scld, &mut solver, Some(&bank));
 
         // 1. Evil Pig Robe magic pulse (`action_state = 27`, clip `0x72`)
-        tomba.set_clothes(ClothesKind::EvilPigRobe);
+        tomba.set_clothes(ClothesKind::EvilEarthPigRobe);
         tomba.step_tick(
             PlayerInput {
                 special_just_pressed: true,
@@ -1981,7 +1994,7 @@ mod tests {
         assert_eq!(tomba.action_state, 0);
 
         // 2. Swimsuit enters swimming (`action_state = 29`) on water hazard (deep water)
-        tomba.set_clothes(ClothesKind::Swimsuit);
+        tomba.set_clothes(ClothesKind::SwimmingPigSuit);
         tomba.ground_surface_kind = 0x8100;
         assert!(tomba.check_water_hazard_entry(Some(&bank)));
         assert_eq!(tomba.action_state, 29);
@@ -2000,7 +2013,7 @@ mod tests {
         assert_eq!(tomba.action_state, 29);
 
         // 3. Squirrel Suit glides on descent (`0xCA` / `0xCB` caps fall velocity to `<= 0x0E00`)
-        tomba.set_clothes(ClothesKind::SquirrelSuit);
+        tomba.set_clothes(ClothesKind::SquirrelClothes);
         tomba.in_water = false;
         tomba.action_state = 2;
         tomba.sub_state = 1;
@@ -2052,5 +2065,61 @@ mod tests {
             Some(&bank),
         );
         assert_eq!(tomba.action_state, 8);
+    }
+
+    #[test]
+    fn mid_air_attack_preserves_vertical_trajectory_without_double_jumping() {
+        let (Some(scld), Some(bank)) = (area04_scld(), tomba_bank()) else {
+            return;
+        };
+        let mut solver = ScldSolver::default();
+        let mut tomba = TombaPlayer::default();
+        tomba.spawn_on_scld(&scld, &mut solver, Some(&bank));
+        tomba.set_weapon(WeaponKind::Boomerang);
+
+        // Jump from ground and wait until Tomba passes apex and starts descending (`dir_y > 0`)
+        tomba.step_tick(
+            PlayerInput {
+                jump_held: true,
+                jump_just_pressed: true,
+                ..Default::default()
+            },
+            &scld,
+            &mut solver,
+            Some(&bank),
+        );
+        for _ in 0..20 {
+            tomba.step_tick(
+                PlayerInput {
+                    jump_held: true,
+                    ..Default::default()
+                },
+                &scld,
+                &mut solver,
+                Some(&bank),
+            );
+        }
+        assert!(tomba.dir_y > 0, "Tomba should be descending after apex, dir_y={}", tomba.dir_y);
+        let pre_attack_vy = tomba.dir_y;
+
+        // Attack in mid-air while descending -> MUST NOT reset dir_y to negative jump_launch_vy!
+        tomba.step_tick(
+            PlayerInput {
+                attack_just_pressed: true,
+                ..Default::default()
+            },
+            &scld,
+            &mut solver,
+            Some(&bank),
+        );
+        assert_eq!(tomba.action_state, 6);
+        // Step one more tick to run action_state 6 case 0 -> case 1
+        tomba.step_tick(PlayerInput::default(), &scld, &mut solver, Some(&bank));
+        assert!(
+            tomba.dir_y >= pre_attack_vy,
+            "Mid-air attack must continue falling (got dir_y={}, was {})",
+            tomba.dir_y,
+            pre_attack_vy
+        );
     }
 }

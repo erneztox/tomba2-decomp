@@ -1,4 +1,6 @@
 //! Playable Tomba controller, 1:1 PS1 skeletal bone pose driver (full 239-clip ANMP bank),
+//! live 3D costume & pants GLB swapping (all 11 suits x 3 pants palettes from `TOMBA2.DAT`),
+//! real 3D/sprite weapon projectile rendering (all 10 `MAIN.EXE` weapons),
 //! 1:1 `MAIN.EXE` + `A00..A0L` per-area camera controller, exact PS1 FOV (`SetGeomScreen`),
 //! and camera-relative directional bindings (`f_UpdateTombaCameraRelativeDirectionBindings`).
 
@@ -6,11 +8,13 @@ use crate::manifest::AssetManifest;
 use crate::schedule::{CameraStateRes, ScratchpadRes, ScldSolverRes, TombaSet};
 use crate::world_viewer::{ActiveAreaState, AreaChangedEvent, DebugFlyCamera};
 use bevy::prelude::*;
+use std::collections::HashSet;
 use tomba2_core::anim::{lerp_ps1_angle, ps1_bone_euler_to_bevy_quat, AnimBank};
 use tomba2_core::area_cameras::chunk_label_to_area_id;
 use tomba2_core::camera::CameraController;
 use tomba2_core::fixed::{game_to_bevy_xyz, GLTF_UNIT_SCALE};
 use tomba2_core::player::{PlayerInput, TombaPlayer};
+use tomba2_core::weapons::{ClothesKind, WeaponKind};
 
 #[derive(Resource, Default)]
 pub struct TombaPlayerRes(pub TombaPlayer);
@@ -37,6 +41,14 @@ pub struct PendingActionInputs {
     pub special: bool,
 }
 
+/// Tracks the currently spawned rigged GLB (`suit_SS_pants_P.glb`) so pressing `3`/`4`
+/// swaps Tomba's 3D costume & pants palette live and re-binds all 17 skeleton joints.
+#[derive(Resource, Default)]
+struct TombaAppearanceTracker {
+    suit: ClothesKind,
+    pants: u8,
+}
+
 /// Cached Bevy entity IDs for `bone_0`..`bone_16` inside `TombaVisualRoot`.
 #[derive(Resource, Default)]
 struct TombaSkeletonEntities {
@@ -47,6 +59,13 @@ struct TombaSkeletonEntities {
 #[derive(Component)]
 pub struct TombaVisualRoot;
 
+#[derive(Component)]
+struct WeaponVisualEntity {
+    projectile_id: u64,
+    weapon: WeaponKind,
+    is_billboard: bool,
+}
+
 pub struct TombaPlayerPlugin;
 
 impl Plugin for TombaPlayerPlugin {
@@ -56,6 +75,7 @@ impl Plugin for TombaPlayerPlugin {
             .init_resource::<TombaAnimBankRes>()
             .init_resource::<CameraMode>()
             .init_resource::<PendingActionInputs>()
+            .init_resource::<TombaAppearanceTracker>()
             .init_resource::<TombaSkeletonEntities>()
             .add_systems(Startup, setup_tomba_player.after(crate::world_viewer::setup_world))
             .add_systems(
@@ -70,15 +90,40 @@ impl Plugin for TombaPlayerPlugin {
                 (
                     capture_player_controls,
                     handle_area_respawn,
+                    sync_tomba_costume_mesh,
                     bind_tomba_skeleton_entities,
                     sync_tomba_visual_transform,
                     sync_tomba_skeletal_bones,
-                    draw_weapon_and_suit_effects,
+                    sync_weapon_visual_entities,
+                    draw_weapon_tethers_and_auras,
                     sync_game_camera_transform,
                 )
                     .chain(),
             );
     }
+}
+
+fn spawn_tomba_rigged_scene(
+    commands: &mut Commands,
+    asset_server: &AssetServer,
+    manifest: &AssetManifest,
+    suit: ClothesKind,
+    pants: u8,
+    bevy_pos: Vec3,
+    bevy_rot: Quat,
+) {
+    let rel = suit.rigged_glb_path(pants);
+    let scene_rel = if manifest.assets_root.join(&rel).is_file() {
+        format!("{rel}#Scene0")
+    } else {
+        "shared/tomba/tomba.glb#Scene0".to_string()
+    };
+    commands.spawn((
+        SceneRoot(asset_server.load(scene_rel)),
+        Transform::from_translation(bevy_pos).with_rotation(bevy_rot),
+        Visibility::Inherited,
+        TombaVisualRoot,
+    ));
 }
 
 fn setup_tomba_player(
@@ -90,6 +135,7 @@ fn setup_tomba_player(
     mut player: ResMut<TombaPlayerRes>,
     mut game_cam: ResMut<GameCameraRes>,
     mut bank_res: ResMut<TombaAnimBankRes>,
+    mut tracker: ResMut<TombaAppearanceTracker>,
     mut cam_proj_q: Query<&mut Projection, With<DebugFlyCamera>>,
 ) {
     let anims_path = manifest.assets_root.join("shared/tomba/tomba_anims.json");
@@ -114,7 +160,6 @@ fn setup_tomba_player(
         game_cam.0.init_for_area(area_id, &player.0);
     }
 
-    // Apply exact PS1 `SetGeomScreen` vertical FOV to the Bevy camera
     if let Ok(mut proj) = cam_proj_q.get_single_mut() {
         if let Projection::Perspective(ref mut persp) = *proj {
             persp.fov = game_cam.0.fov_y_radians();
@@ -123,12 +168,18 @@ fn setup_tomba_player(
 
     let g = player.0.interpolated_game_pos(1.0);
     let bevy_pos = Vec3::from(game_to_bevy_xyz(g[0], g[1], g[2]));
+    tracker.suit = player.0.equipped_clothes;
+    tracker.pants = player.0.extra.equipped_pants;
 
-    commands.spawn((
-        SceneRoot(asset_server.load("shared/tomba/tomba.glb#Scene0")),
-        Transform::from_translation(bevy_pos),
-        TombaVisualRoot,
-    ));
+    spawn_tomba_rigged_scene(
+        &mut commands,
+        &asset_server,
+        &manifest,
+        tracker.suit,
+        tracker.pants,
+        bevy_pos,
+        Quat::IDENTITY,
+    );
 }
 
 fn capture_player_controls(
@@ -159,7 +210,7 @@ fn capture_player_controls(
         }
     }
 
-    // Live equipment hotkeys: 1/2 = weapon, 3 = suit/clothes, 4 = pants tier (0..3)
+    // Live equipment hotkeys: 1/2 = 10 official weapons, 3 = 11 official suits, 4 = 3 official pants
     if keys.just_pressed(KeyCode::Digit1) {
         let w = player.0.equipped_weapon.prev();
         player.0.set_weapon(w);
@@ -169,11 +220,15 @@ fn capture_player_controls(
         player.0.set_weapon(w);
     }
     if keys.just_pressed(KeyCode::Digit3) {
-        let c = player.0.equipped_clothes.next();
+        let c = if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) {
+            player.0.equipped_clothes.prev()
+        } else {
+            player.0.equipped_clothes.next()
+        };
         player.0.set_clothes(c);
     }
     if keys.just_pressed(KeyCode::Digit4) {
-        let next_tier = (player.0.extra.equipped_pants + 1) % 4;
+        let next_tier = (player.0.extra.equipped_pants + 1) % 3;
         player.0.set_pants(next_tier);
     }
 
@@ -206,9 +261,18 @@ fn handle_area_respawn(
     mut cam_proj_q: Query<&mut Projection, With<DebugFlyCamera>>,
 ) {
     for _ in events.read() {
+        let prev_weapon = player.0.equipped_weapon;
+        let prev_clothes = player.0.equipped_clothes;
+        let prev_pants = player.0.extra.equipped_pants;
+        let prev_hp = player.0.extra.current_health;
+
         let (area_id, _purified) = chunk_label_to_area_id(&active.chunk_label);
         if let Some(scld) = &active.scld {
             player.0.spawn_on_scld(scld, &mut solver.0, bank_res.0.as_ref());
+            player.0.set_weapon(prev_weapon);
+            player.0.set_clothes(prev_clothes);
+            player.0.set_pants(prev_pants);
+            player.0.extra.current_health = prev_hp;
             game_cam.0.init_for_area(area_id, &player.0);
         }
         if let Ok(mut proj) = cam_proj_q.get_single_mut() {
@@ -217,6 +281,48 @@ fn handle_area_respawn(
             }
         }
     }
+}
+
+/// Hot-swaps Tomba's rigged 3D `.glb` mesh in real time whenever suit (`3`) or pants (`4`) changes!
+fn sync_tomba_costume_mesh(
+    mut commands: Commands,
+    asset_server: Res<AssetServer>,
+    manifest: Res<AssetManifest>,
+    fixed_time: Res<Time<Fixed>>,
+    player: Res<TombaPlayerRes>,
+    mut tracker: ResMut<TombaAppearanceTracker>,
+    mut skel: ResMut<TombaSkeletonEntities>,
+    existing_q: Query<Entity, With<TombaVisualRoot>>,
+) {
+    let want_suit = player.0.equipped_clothes;
+    let want_pants = player.0.extra.equipped_pants.min(2);
+    if tracker.suit == want_suit && tracker.pants == want_pants {
+        return;
+    }
+
+    for e in &existing_q {
+        commands.entity(e).despawn_recursive();
+    }
+    skel.bones.clear();
+    skel.bound = false;
+    tracker.suit = want_suit;
+    tracker.pants = want_pants;
+
+    let alpha = fixed_time.overstep_fraction();
+    let g = player.0.interpolated_game_pos(alpha);
+    let bevy_pos = Vec3::from(game_to_bevy_xyz(g[0], g[1], g[2]));
+    let (bevy_yaw, bevy_pitch) = player.0.interpolated_bevy_yaw_pitch(alpha);
+    let bevy_rot = Quat::from_rotation_y(bevy_yaw) * Quat::from_rotation_x(bevy_pitch);
+
+    spawn_tomba_rigged_scene(
+        &mut commands,
+        &asset_server,
+        &manifest,
+        want_suit,
+        want_pants,
+        bevy_pos,
+        bevy_rot,
+    );
 }
 
 /// Step 1 (`TombaSet::Player` — `MAIN 0x80058918`): deterministic 30 Hz player simulation.
@@ -247,8 +353,6 @@ fn step_tomba_player(
         let up = keys.pressed(KeyCode::KeyW) || keys.pressed(KeyCode::ArrowUp);
         let down = keys.pressed(KeyCode::KeyS) || keys.pressed(KeyCode::ArrowDown);
         let raw_x = (right as i8) - (left as i8);
-        // Exact `f_UpdateTombaCameraRelativeDirectionBindings` (`0x80055c9c`):
-        // screen-Right always moves Tomba rightward on screen regardless of rail orientation!
         let move_x = if game_cam.0.screen_right_is_plane_positive(player.0.plane_yaw_4096) {
             raw_x
         } else {
@@ -292,13 +396,16 @@ fn step_game_camera(
     cam_state.0.focus_z = game_cam.0.focus_z.int_part();
 }
 
-/// Locates `bone_0`..`bone_16` once the `tomba.glb` scene finishes spawning.
+/// Locates `bone_0`..`bone_16` once the rigged Tomba `.glb` scene finishes spawning,
+/// and immediately applies Tomba's current pose so mesh swaps have zero T-pose flash!
 fn bind_tomba_skeleton_entities(
     bank_res: Res<TombaAnimBankRes>,
+    player: Res<TombaPlayerRes>,
     mut skel: ResMut<TombaSkeletonEntities>,
     root_q: Query<Entity, With<TombaVisualRoot>>,
     children_q: Query<&Children>,
     names_q: Query<&Name>,
+    mut tf_q: Query<&mut Transform>,
 ) {
     if skel.bound {
         return;
@@ -334,112 +441,18 @@ fn bind_tomba_skeleton_entities(
     if found == bank.bone_count {
         skel.bones = bones;
         skel.bound = true;
+        apply_skeletal_pose_to_bones(bank, &skel, &player.0, 1.0, &mut tf_q);
     }
 }
 
-/// Smoothly interpolates Tomba's 3D world Transform & invulnerability blink at monitor refresh rate.
-fn sync_tomba_visual_transform(
-    fixed_time: Res<Time<Fixed>>,
-    player: Res<TombaPlayerRes>,
-    mut q: Query<(&mut Transform, &mut Visibility), With<TombaVisualRoot>>,
+fn apply_skeletal_pose_to_bones(
+    bank: &AnimBank,
+    skel: &TombaSkeletonEntities,
+    player: &TombaPlayer,
+    alpha: f32,
+    tf_q: &mut Query<&mut Transform>,
 ) {
-    let Ok((mut tf, mut vis)) = q.get_single_mut() else {
-        return;
-    };
-    let alpha = fixed_time.overstep_fraction();
-    let g = player.0.interpolated_game_pos(alpha);
-    tf.translation = Vec3::from(game_to_bevy_xyz(g[0], g[1], g[2]));
-
-    let (bevy_yaw, bevy_pitch) = player.0.interpolated_bevy_yaw_pitch(alpha);
-    tf.rotation = Quat::from_rotation_y(bevy_yaw) * Quat::from_rotation_x(bevy_pitch);
-    *vis = if player.0.is_blink_hidden() {
-        Visibility::Hidden
-    } else {
-        Visibility::Inherited
-    };
-}
-
-/// Renders active weapon swings, grapple/blackjack chains, boomerangs, charge aura,
-/// rope swing tethers, and Evil Pig Robe shockwaves cleanly in 3D world space.
-fn draw_weapon_and_suit_effects(
-    fixed_time: Res<Time<Fixed>>,
-    player: Res<TombaPlayerRes>,
-    mut gizmos: Gizmos,
-) {
-    use tomba2_core::weapons::WeaponKind;
-
-    let alpha = fixed_time.overstep_fraction();
-    let t = &player.0;
-    let tg = t.interpolated_game_pos(alpha);
-    let tomba_pos = Vec3::from(game_to_bevy_xyz(tg[0], tg[1], tg[2]));
-
-    if t.attack_charged {
-        gizmos.sphere(Isometry3d::from_translation(tomba_pos), 0.85, Color::srgb(1.0, 0.88, 0.2));
-    }
-
-    if t.evil_pig_power_active {
-        let r = 1.5 + ((25 - t.timer_40.clamp(0, 25)) as f32) * 0.22;
-        gizmos.sphere(Isometry3d::from_translation(tomba_pos), r, Color::srgb(0.85, 0.2, 1.0));
-    }
-
-    if t.action_state == 25 {
-        let a = t.climb_anchor_pos;
-        let anchor = Vec3::from(game_to_bevy_xyz(a[0] as f32, a[1] as f32, a[2] as f32));
-        gizmos.line(anchor, tomba_pos + Vec3::Y * 0.5, Color::srgb(0.95, 0.8, 0.35));
-        gizmos.sphere(Isometry3d::from_translation(anchor), 0.22, Color::srgb(1.0, 0.7, 0.1));
-    }
-
-    for proj in &t.active_projectiles {
-        let pg = proj.interpolated_game_pos(alpha);
-        let p = Vec3::from(game_to_bevy_xyz(pg[0], pg[1], pg[2]));
-        let o = Vec3::from(game_to_bevy_xyz(proj.origin[0], proj.origin[1], proj.origin[2]));
-        let rad = (proj.radius as f32 / GLTF_UNIT_SCALE).max(0.25);
-
-        let color = match proj.weapon {
-            WeaponKind::Blackjack => {
-                if proj.charged {
-                    Color::srgb(1.0, 0.85, 0.15)
-                } else {
-                    Color::srgb(0.85, 0.85, 0.92)
-                }
-            }
-            WeaponKind::Grapple => Color::srgb(0.95, 0.75, 0.2),
-            WeaponKind::SteelGrapple => Color::srgb(0.75, 0.9, 1.0),
-            WeaponKind::Boomerang => Color::srgb(1.0, 0.65, 0.15),
-            WeaponKind::IceBoomerang => Color::srgb(0.3, 0.92, 1.0),
-            WeaponKind::FireBoomerang => Color::srgb(1.0, 0.25, 0.1),
-            WeaponKind::Hammer | WeaponKind::DokaHammer => Color::srgb(0.9, 0.55, 0.25),
-            WeaponKind::TorchHammer => Color::srgb(1.0, 0.4, 0.1),
-            WeaponKind::PigBagWeapon => Color::srgb(0.9, 0.25, 0.95),
-        };
-
-        if matches!(
-            proj.weapon,
-            WeaponKind::Blackjack | WeaponKind::Grapple | WeaponKind::SteelGrapple
-        ) {
-            gizmos.line(o, p, color);
-        }
-        gizmos.sphere(Isometry3d::from_translation(p), rad * 0.55, color);
-    }
-}
-
-/// Drives all 17 Tomba skeleton joints directly from `tomba2_core`'s 1:1 `SkeletalAnimPlayer`.
-fn sync_tomba_skeletal_bones(
-    fixed_time: Res<Time<Fixed>>,
-    bank_res: Res<TombaAnimBankRes>,
-    skel: Res<TombaSkeletonEntities>,
-    player: Res<TombaPlayerRes>,
-    mut tf_q: Query<&mut Transform>,
-) {
-    if !skel.bound {
-        return;
-    }
-    let Some(bank) = &bank_res.0 else {
-        return;
-    };
-    let alpha = fixed_time.overstep_fraction().clamp(0.0, 1.0);
-    let anim = &player.0.anim;
-
+    let anim = &player.anim;
     let lerp_i16 = |a: i16, b: i16| (a as f32) + ((b as f32) - (a as f32)) * alpha;
     let rx_game = lerp_i16(anim.prev.root[0], anim.curr.root[0]);
     let ry_game = lerp_i16(anim.prev.root[1], anim.curr.root[1]);
@@ -482,6 +495,199 @@ fn sync_tomba_skeletal_bones(
                 s[1] as f32 / 4096.0,
                 s[0] as f32 / 4096.0,
             );
+        }
+    }
+}
+
+/// Smoothly interpolates Tomba's 3D world Transform & invulnerability blink at monitor refresh rate.
+fn sync_tomba_visual_transform(
+    fixed_time: Res<Time<Fixed>>,
+    player: Res<TombaPlayerRes>,
+    mut q: Query<(&mut Transform, &mut Visibility), With<TombaVisualRoot>>,
+) {
+    let Ok((mut tf, mut vis)) = q.get_single_mut() else {
+        return;
+    };
+    let alpha = fixed_time.overstep_fraction();
+    let g = player.0.interpolated_game_pos(alpha);
+    tf.translation = Vec3::from(game_to_bevy_xyz(g[0], g[1], g[2]));
+
+    let (bevy_yaw, bevy_pitch) = player.0.interpolated_bevy_yaw_pitch(alpha);
+    tf.rotation = Quat::from_rotation_y(bevy_yaw) * Quat::from_rotation_x(bevy_pitch);
+    *vis = if player.0.is_blink_hidden() {
+        Visibility::Hidden
+    } else {
+        Visibility::Inherited
+    };
+}
+
+/// Drives all 17 Tomba skeleton joints directly from `tomba2_core`'s 1:1 `SkeletalAnimPlayer`.
+fn sync_tomba_skeletal_bones(
+    fixed_time: Res<Time<Fixed>>,
+    bank_res: Res<TombaAnimBankRes>,
+    skel: Res<TombaSkeletonEntities>,
+    player: Res<TombaPlayerRes>,
+    mut tf_q: Query<&mut Transform>,
+) {
+    if !skel.bound {
+        return;
+    }
+    let Some(bank) = &bank_res.0 else {
+        return;
+    };
+    let alpha = fixed_time.overstep_fraction().clamp(0.0, 1.0);
+    apply_skeletal_pose_to_bones(bank, &skel, &player.0, alpha, &mut tf_q);
+}
+
+/// Spawns, animates, and despawns real 3D `.glb` / sprite entities for all 10 Tomba weapons!
+fn sync_weapon_visual_entities(
+    mut commands: Commands,
+    asset_server: Res<AssetServer>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    fixed_time: Res<Time<Fixed>>,
+    player: Res<TombaPlayerRes>,
+    cam_q: Query<&Transform, (With<DebugFlyCamera>, Without<WeaponVisualEntity>)>,
+    mut existing_q: Query<(Entity, &WeaponVisualEntity, &mut Transform), Without<DebugFlyCamera>>,
+) {
+    let alpha = fixed_time.overstep_fraction();
+    let cam_pos = cam_q.get_single().map(|t| t.translation).ok();
+    let live_ids: HashSet<u64> = player
+        .0
+        .active_projectiles
+        .iter()
+        .filter(|p| p.alive)
+        .map(|p| p.id)
+        .collect();
+
+    let mut seen_ids = HashSet::new();
+    for (entity, vis, mut tf) in &mut existing_q {
+        if !live_ids.contains(&vis.projectile_id) {
+            commands.entity(entity).despawn_recursive();
+            continue;
+        }
+        seen_ids.insert(vis.projectile_id);
+        if let Some(proj) = player
+            .0
+            .active_projectiles
+            .iter()
+            .find(|p| p.id == vis.projectile_id)
+        {
+            let pg = proj.interpolated_game_pos(alpha);
+            let pos = Vec3::from(game_to_bevy_xyz(pg[0], pg[1], pg[2]));
+            tf.translation = pos;
+            if vis.is_billboard {
+                if let Some(eye) = cam_pos {
+                    let to_cam = Vec3::new(eye.x - pos.x, 0.0, eye.z - pos.z);
+                    if to_cam.length_squared() > 1e-4 {
+                        tf.look_to(-to_cam.normalize(), Vec3::Y);
+                    }
+                }
+            } else {
+                let scale_rad = std::f32::consts::TAU / 4096.0;
+                let yaw = -(proj.yaw_4096 as f32 * scale_rad);
+                let spin = proj.orbit_angle_4096 as f32 * scale_rad;
+                tf.rotation = if vis.weapon.is_boomerang() {
+                    Quat::from_rotation_y(yaw + spin) * Quat::from_rotation_x(0.35)
+                } else if vis.weapon.is_heavy() {
+                    Quat::from_rotation_y(yaw) * Quat::from_rotation_x(spin - 1.1)
+                } else {
+                    Quat::from_rotation_y(yaw)
+                };
+            }
+        }
+    }
+
+    for proj in &player.0.active_projectiles {
+        if !proj.alive || seen_ids.contains(&proj.id) {
+            continue;
+        }
+        let pg = proj.interpolated_game_pos(alpha);
+        let pos = Vec3::from(game_to_bevy_xyz(pg[0], pg[1], pg[2]));
+        let scale = if proj.charged && !proj.weapon.is_heavy() {
+            1.35
+        } else {
+            1.0
+        };
+
+        if proj.weapon.is_sprite_asset() {
+            let size = if proj.weapon == WeaponKind::Blackjack {
+                0.85 * scale
+            } else {
+                0.95 * scale
+            };
+            let quad = meshes.add(Rectangle::new(size, size));
+            let mat = materials.add(StandardMaterial {
+                base_color_texture: Some(asset_server.load(proj.weapon.asset_path())),
+                alpha_mode: AlphaMode::Mask(0.5),
+                unlit: true,
+                cull_mode: None,
+                ..default()
+            });
+            commands.spawn((
+                Mesh3d(quad),
+                MeshMaterial3d(mat),
+                Transform::from_translation(pos),
+                WeaponVisualEntity {
+                    projectile_id: proj.id,
+                    weapon: proj.weapon,
+                    is_billboard: true,
+                },
+            ));
+        } else {
+            commands.spawn((
+                SceneRoot(asset_server.load(format!("{}#Scene0", proj.weapon.asset_path()))),
+                Transform::from_translation(pos).with_scale(Vec3::splat(scale)),
+                WeaponVisualEntity {
+                    projectile_id: proj.id,
+                    weapon: proj.weapon,
+                    is_billboard: false,
+                },
+            ));
+        }
+    }
+}
+
+/// Draws PS1 line-primitive chain/rope tethers for Blackjack, Grapple, Doka Pin, and rope swings,
+/// plus charge/magic feedback rings.
+fn draw_weapon_tethers_and_auras(
+    fixed_time: Res<Time<Fixed>>,
+    player: Res<TombaPlayerRes>,
+    mut gizmos: Gizmos,
+) {
+    let alpha = fixed_time.overstep_fraction();
+    let t = &player.0;
+    let tg = t.interpolated_game_pos(alpha);
+    let tomba_pos = Vec3::from(game_to_bevy_xyz(tg[0], tg[1], tg[2]));
+
+    if t.attack_charged {
+        gizmos.circle(
+            Isometry3d::new(tomba_pos + Vec3::Y * 0.1, Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
+            0.95,
+            Color::srgb(1.0, 0.88, 0.2),
+        );
+    }
+
+    if t.evil_pig_power_active {
+        let r = 1.5 + ((25 - t.timer_40.clamp(0, 25)) as f32) * 0.24;
+        gizmos.sphere(Isometry3d::from_translation(tomba_pos), r, Color::srgb(0.85, 0.2, 1.0));
+    }
+
+    if t.action_state == 25 {
+        let a = t.climb_anchor_pos;
+        let anchor = Vec3::from(game_to_bevy_xyz(a[0] as f32, a[1] as f32, a[2] as f32));
+        gizmos.line(anchor, tomba_pos + Vec3::Y * 0.5, Color::srgb(0.95, 0.8, 0.35));
+    }
+
+    for proj in &t.active_projectiles {
+        if matches!(
+            proj.weapon,
+            WeaponKind::Blackjack | WeaponKind::Grapple | WeaponKind::DokaPin
+        ) {
+            let pg = proj.interpolated_game_pos(alpha);
+            let p = Vec3::from(game_to_bevy_xyz(pg[0], pg[1], pg[2]));
+            let o = Vec3::from(game_to_bevy_xyz(proj.origin[0], proj.origin[1], proj.origin[2]));
+            gizmos.line(o, p, Color::srgb(0.88, 0.88, 0.94));
         }
     }
 }

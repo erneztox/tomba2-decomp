@@ -398,11 +398,12 @@ fn update_hud_text(
         let charge_tag = if t.attack_charged { " [CARGADA]" } else { "" };
         let hearts_full = t.extra.current_health / 2;
         let hearts_half = t.extra.current_health % 2;
+        let pants_name = tomba2_core::weapons::pants_display_name(t.extra.equipped_pants);
         **text = format!(
             "Tomba! 2 Bevy | {} [{}] (planos: {}) | Plano #{} | Estado: {} ({}/{}) | Clip: 0x{:02X} | HP: {}.{} / {}\n\
-             Arma: {}{} | Traje: {} | Pantalones: T{} | Cam: {} (Z{}) | Actores: {} | Cofres: {}/{} | AP: {}\n\
+             Arma: {}{} | Traje: {} | Pantalones: {} | Cam: {} (Z{}) | Actores: {} | Cofres: {}/{} | AP: {}\n\
              A/D: correr | W/S: cruce/trepar | Espacio/Z: saltar/planear | Shift: dash | J/X/Click: atacar(cargar) | K/F: agarrar/lanzar | E: usar | R: poder\n\
-             1/2: arma | 3: traje | 4: pant | C: cam | V: arriba | G: SCLD [{}] | H: hitboxes [{}] | [/]: area | Tick: {}",
+             1/2: arma | 3: traje (11) | 4: pantalones (3) | C: cam | V: arriba | G: SCLD [{}] | H: hitboxes [{}] | [/]: area | Tick: {}",
             area_display_name(c.area_id),
             active.chunk_label,
             planes,
@@ -417,7 +418,7 @@ fn update_hud_text(
             t.equipped_weapon.display_name(),
             charge_tag,
             t.equipped_clothes.display_name(),
-            t.extra.equipped_pants,
+            pants_name,
             cam_label,
             c.area_substate,
             world_actors.0.visible_count(),

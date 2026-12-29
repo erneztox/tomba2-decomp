@@ -1,0 +1,537 @@
+{
+  "zword_version": "0.2.7",
+  "mode": "full_ps1_ram_per_overlay",
+  "elapsed_total_sec": 10.64,
+  "total_binaries": 29,
+  "total_functions": 7857,
+  "total_named_functions": 3035,
+  "total_complete": 5945,
+  "total_partial": 1912,
+  "total_failed": 0,
+  "total_recorded_instructions": 621298,
+  "total_rendered_exact": 601791,
+  "binaries": [
+    {
+      "binary": "SCUS",
+      "range": [
+        "0x80010000",
+        "0x80038800"
+      ],
+      "functions": 300,
+      "named_functions": 212,
+      "status": {
+        "complete": 207,
+        "partial": 93
+      },
+      "recorded_instructions": 12969,
+      "rendered_exact": 12794,
+      "rendered_opaque": 105,
+      "output_c": "decomp/SCUS.c",
+      "elapsed_sec": 0.09
+    },
+    {
+      "binary": "MAIN",
+      "range": [
+        "0x80010000",
+        "0x800be800"
+      ],
+      "functions": 1735,
+      "named_functions": 1281,
+      "status": {
+        "complete": 1329,
+        "partial": 406
+      },
+      "recorded_instructions": 110091,
+      "rendered_exact": 107494,
+      "rendered_opaque": 2350,
+      "output_c": "decomp/MAIN.c",
+      "elapsed_sec": 0.35
+    },
+    {
+      "binary": "A00",
+      "range": [
+        "0x80108f9c",
+        "0x8014e944"
+      ],
+      "functions": 548,
+      "named_functions": 486,
+      "status": {
+        "partial": 133,
+        "complete": 415
+      },
+      "recorded_instructions": 49161,
+      "rendered_exact": 47804,
+      "rendered_opaque": 1295,
+      "output_c": "decomp/overlays/A00.c",
+      "elapsed_sec": 0.43
+    },
+    {
+      "binary": "A01",
+      "range": [
+        "0x80108f9c",
+        "0x8013a678"
+      ],
+      "functions": 458,
+      "named_functions": 77,
+      "status": {
+        "partial": 108,
+        "complete": 350
+      },
+      "recorded_instructions": 38080,
+      "rendered_exact": 36197,
+      "rendered_opaque": 1866,
+      "output_c": "decomp/overlays/A01.c",
+      "elapsed_sec": 0.41
+    },
+    {
+      "binary": "A02",
+      "range": [
+        "0x80108f9c",
+        "0x8013a0c8"
+      ],
+      "functions": 354,
+      "named_functions": 55,
+      "status": {
+        "partial": 74,
+        "complete": 280
+      },
+      "recorded_instructions": 26598,
+      "rendered_exact": 25864,
+      "rendered_opaque": 721,
+      "output_c": "decomp/overlays/A02.c",
+      "elapsed_sec": 0.37
+    },
+    {
+      "binary": "A03",
+      "range": [
+        "0x80108f9c",
+        "0x8011c208"
+      ],
+      "functions": 83,
+      "named_functions": 40,
+      "status": {
+        "partial": 39,
+        "complete": 44
+      },
+      "recorded_instructions": 12683,
+      "rendered_exact": 12499,
+      "rendered_opaque": 165,
+      "output_c": "decomp/overlays/A03.c",
+      "elapsed_sec": 0.32
+    },
+    {
+      "binary": "A04",
+      "range": [
+        "0x80108f9c",
+        "0x80146340"
+      ],
+      "functions": 528,
+      "named_functions": 93,
+      "status": {
+        "partial": 109,
+        "complete": 419
+      },
+      "recorded_instructions": 48751,
+      "rendered_exact": 46845,
+      "rendered_opaque": 1880,
+      "output_c": "decomp/overlays/A04.c",
+      "elapsed_sec": 0.45
+    },
+    {
+      "binary": "A05",
+      "range": [
+        "0x80108f9c",
+        "0x80142250"
+      ],
+      "functions": 529,
+      "named_functions": 111,
+      "status": {
+        "partial": 120,
+        "complete": 409
+      },
+      "recorded_instructions": 42224,
+      "rendered_exact": 41052,
+      "rendered_opaque": 1144,
+      "output_c": "decomp/overlays/A05.c",
+      "elapsed_sec": 0.42
+    },
+    {
+      "binary": "A06",
+      "range": [
+        "0x80108f9c",
+        "0x8014e658"
+      ],
+      "functions": 566,
+      "named_functions": 119,
+      "status": {
+        "partial": 135,
+        "complete": 431
+      },
+      "recorded_instructions": 46747,
+      "rendered_exact": 44578,
+      "rendered_opaque": 2140,
+      "output_c": "decomp/overlays/A06.c",
+      "elapsed_sec": 0.42
+    },
+    {
+      "binary": "A07",
+      "range": [
+        "0x80108f9c",
+        "0x801410f4"
+      ],
+      "functions": 417,
+      "named_functions": 80,
+      "status": {
+        "partial": 87,
+        "complete": 330
+      },
+      "recorded_instructions": 32805,
+      "rendered_exact": 32079,
+      "rendered_opaque": 715,
+      "output_c": "decomp/overlays/A07.c",
+      "elapsed_sec": 0.39
+    },
+    {
+      "binary": "A08",
+      "range": [
+        "0x80108f9c",
+        "0x80149f28"
+      ],
+      "functions": 593,
+      "named_functions": 127,
+      "status": {
+        "partial": 108,
+        "complete": 485
+      },
+      "recorded_instructions": 46026,
+      "rendered_exact": 44573,
+      "rendered_opaque": 1439,
+      "output_c": "decomp/overlays/A08.c",
+      "elapsed_sec": 0.44
+    },
+    {
+      "binary": "A09",
+      "range": [
+        "0x80108f9c",
+        "0x8010e609"
+      ],
+      "functions": 65,
+      "named_functions": 37,
+      "status": {
+        "partial": 12,
+        "complete": 53
+      },
+      "recorded_instructions": 4639,
+      "rendered_exact": 4587,
+      "rendered_opaque": 50,
+      "output_c": "decomp/overlays/A09.c",
+      "elapsed_sec": 0.31
+    },
+    {
+      "binary": "A0A",
+      "range": [
+        "0x80108f9c",
+        "0x80127dd4"
+      ],
+      "functions": 176,
+      "named_functions": 31,
+      "status": {
+        "partial": 51,
+        "complete": 125
+      },
+      "recorded_instructions": 14994,
+      "rendered_exact": 14601,
+      "rendered_opaque": 381,
+      "output_c": "decomp/overlays/A0A.c",
+      "elapsed_sec": 0.34
+    },
+    {
+      "binary": "A0B",
+      "range": [
+        "0x80108f9c",
+        "0x80125304"
+      ],
+      "functions": 152,
+      "named_functions": 29,
+      "status": {
+        "partial": 50,
+        "complete": 102
+      },
+      "recorded_instructions": 16085,
+      "rendered_exact": 15613,
+      "rendered_opaque": 454,
+      "output_c": "decomp/overlays/A0B.c",
+      "elapsed_sec": 0.34
+    },
+    {
+      "binary": "A0C",
+      "range": [
+        "0x80108f9c",
+        "0x8012715c"
+      ],
+      "functions": 165,
+      "named_functions": 32,
+      "status": {
+        "partial": 50,
+        "complete": 115
+      },
+      "recorded_instructions": 16978,
+      "rendered_exact": 16547,
+      "rendered_opaque": 414,
+      "output_c": "decomp/overlays/A0C.c",
+      "elapsed_sec": 0.35
+    },
+    {
+      "binary": "A0D",
+      "range": [
+        "0x80108f9c",
+        "0x801262c4"
+      ],
+      "functions": 149,
+      "named_functions": 32,
+      "status": {
+        "partial": 45,
+        "complete": 104
+      },
+      "recorded_instructions": 13726,
+      "rendered_exact": 13236,
+      "rendered_opaque": 480,
+      "output_c": "decomp/overlays/A0D.c",
+      "elapsed_sec": 0.35
+    },
+    {
+      "binary": "A0E",
+      "range": [
+        "0x80108f9c",
+        "0x8012768c"
+      ],
+      "functions": 154,
+      "named_functions": 33,
+      "status": {
+        "partial": 55,
+        "complete": 99
+      },
+      "recorded_instructions": 15631,
+      "rendered_exact": 14885,
+      "rendered_opaque": 741,
+      "output_c": "decomp/overlays/A0E.c",
+      "elapsed_sec": 0.36
+    },
+    {
+      "binary": "A0F",
+      "range": [
+        "0x80108f9c",
+        "0x8012a0e8"
+      ],
+      "functions": 185,
+      "named_functions": 43,
+      "status": {
+        "partial": 47,
+        "complete": 138
+      },
+      "recorded_instructions": 15910,
+      "rendered_exact": 15411,
+      "rendered_opaque": 484,
+      "output_c": "decomp/overlays/A0F.c",
+      "elapsed_sec": 0.36
+    },
+    {
+      "binary": "A0G",
+      "range": [
+        "0x80108f9c",
+        "0x8010d5d8"
+      ],
+      "functions": 53,
+      "named_functions": 11,
+      "status": {
+        "partial": 18,
+        "complete": 35
+      },
+      "recorded_instructions": 4805,
+      "rendered_exact": 4540,
+      "rendered_opaque": 262,
+      "output_c": "decomp/overlays/A0G.c",
+      "elapsed_sec": 0.33
+    },
+    {
+      "binary": "A0H",
+      "range": [
+        "0x80108f9c",
+        "0x8010c65c"
+      ],
+      "functions": 47,
+      "named_functions": 12,
+      "status": {
+        "partial": 16,
+        "complete": 31
+      },
+      "recorded_instructions": 4592,
+      "rendered_exact": 4334,
+      "rendered_opaque": 255,
+      "output_c": "decomp/overlays/A0H.c",
+      "elapsed_sec": 0.32
+    },
+    {
+      "binary": "A0I",
+      "range": [
+        "0x80108f9c",
+        "0x8010cacc"
+      ],
+      "functions": 47,
+      "named_functions": 13,
+      "status": {
+        "partial": 14,
+        "complete": 33
+      },
+      "recorded_instructions": 4570,
+      "rendered_exact": 4347,
+      "rendered_opaque": 220,
+      "output_c": "decomp/overlays/A0I.c",
+      "elapsed_sec": 0.32
+    },
+    {
+      "binary": "A0J",
+      "range": [
+        "0x80108f9c",
+        "0x8010da18"
+      ],
+      "functions": 67,
+      "named_functions": 12,
+      "status": {
+        "partial": 16,
+        "complete": 51
+      },
+      "recorded_instructions": 5373,
+      "rendered_exact": 5150,
+      "rendered_opaque": 217,
+      "output_c": "decomp/overlays/A0J.c",
+      "elapsed_sec": 0.32
+    },
+    {
+      "binary": "A0K",
+      "range": [
+        "0x80108f9c",
+        "0x8011fc60"
+      ],
+      "functions": 182,
+      "named_functions": 46,
+      "status": {
+        "partial": 42,
+        "complete": 140
+      },
+      "recorded_instructions": 14610,
+      "rendered_exact": 14035,
+      "rendered_opaque": 563,
+      "output_c": "decomp/overlays/A0K.c",
+      "elapsed_sec": 0.35
+    },
+    {
+      "binary": "A0L",
+      "range": [
+        "0x80108f9c",
+        "0x8011b3ec"
+      ],
+      "functions": 151,
+      "named_functions": 23,
+      "status": {
+        "partial": 45,
+        "complete": 106
+      },
+      "recorded_instructions": 10281,
+      "rendered_exact": 9918,
+      "rendered_opaque": 356,
+      "output_c": "decomp/overlays/A0L.c",
+      "elapsed_sec": 0.35
+    },
+    {
+      "binary": "CRD",
+      "range": [
+        "0x8018a000",
+        "0x801901e4"
+      ],
+      "functions": 35,
+      "named_functions": 0,
+      "status": {
+        "complete": 29,
+        "partial": 6
+      },
+      "recorded_instructions": 5580,
+      "rendered_exact": 5520,
+      "rendered_opaque": 60,
+      "output_c": "decomp/overlays/CRD.c",
+      "elapsed_sec": 0.49
+    },
+    {
+      "binary": "DEMO",
+      "range": [
+        "0x80106228",
+        "0x80107724"
+      ],
+      "functions": 15,
+      "named_functions": 0,
+      "status": {
+        "partial": 4,
+        "complete": 11
+      },
+      "recorded_instructions": 930,
+      "rendered_exact": 921,
+      "rendered_opaque": 8,
+      "output_c": "decomp/overlays/DEMO.c",
+      "elapsed_sec": 0.32
+    },
+    {
+      "binary": "GAME",
+      "range": [
+        "0x80106228",
+        "0x80108f9c"
+      ],
+      "functions": 33,
+      "named_functions": 0,
+      "status": {
+        "complete": 21,
+        "partial": 12
+      },
+      "recorded_instructions": 1318,
+      "rendered_exact": 1316,
+      "rendered_opaque": 0,
+      "output_c": "decomp/overlays/GAME.c",
+      "elapsed_sec": 0.3
+    },
+    {
+      "binary": "OPN",
+      "range": [
+        "0x8018a000",
+        "0x8018d51c"
+      ],
+      "functions": 16,
+      "named_functions": 0,
+      "status": {
+        "complete": 10,
+        "partial": 6
+      },
+      "recorded_instructions": 1313,
+      "rendered_exact": 1304,
+      "rendered_opaque": 6,
+      "output_c": "decomp/overlays/OPN.c",
+      "elapsed_sec": 0.52
+    },
+    {
+      "binary": "SOP",
+      "range": [
+        "0x80108f9c",
+        "0x8010d498"
+      ],
+      "functions": 54,
+      "named_functions": 0,
+      "status": {
+        "partial": 11,
+        "complete": 43
+      },
+      "recorded_instructions": 3828,
+      "rendered_exact": 3747,
+      "rendered_opaque": 75,
+      "output_c": "decomp/overlays/SOP.c",
+      "elapsed_sec": 0.31
+    }
+  ]
+}

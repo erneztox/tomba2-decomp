@@ -37,12 +37,13 @@ __pycache__/
 *.log
 *.lck
 
-# Ghidra Project files
+# Ghidra / Zword toolchains and local stores
 ghidra/
 *.gpr
 *.rep/
 tools/ghidra-mcp/
+tools/zword/
+.zword/
 
 # External reference repositories
 Tomba2Edit/
-Tomba2Engine/

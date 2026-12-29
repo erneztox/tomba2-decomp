@@ -388,7 +388,7 @@ fn update_hud_text(
             CameraMode::DebugFly => "FREE FLY",
         };
         **text = format!(
-            "Tomba! 2 Bevy | Area {} (planos: {}) | Plano #{} | Pos: ({}, {}, {}) | Vel: {} vy={} | Anim: {:?} | Cam: {} | Tick: {}\n\
+            "Tomba! 2 Bevy | Area {} (planos: {}) | Plano #{} | Pos: ({}, {}, {}) | Spd: {} vy={} | St: {}/{}/{} | Clip: 0x{:02X} | Cam: {} | Tick: {}\n\
              A/D: correr | W/S: cruce 2.5D | Espacio/Z: saltar | Shift: dash | C: camara | V: voltear camara | G: SCLD [{}] | [/]: area",
             active.chunk_label,
             planes,
@@ -397,8 +397,11 @@ fn update_hud_text(
             t.actor.pos_y.int_part(),
             t.actor.pos_z.int_part(),
             t.speed,
-            t.vel_y,
-            t.anim,
+            t.dir_y,
+            t.action_state,
+            t.sub_state,
+            t.air_state,
+            t.anim.clip_id,
             cam_label,
             scratch.0.tick_counter,
             active.overlay_mode.label(),

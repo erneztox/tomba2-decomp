@@ -188,13 +188,13 @@ def extract_tomba_rigged(
     common_vram: bytes | None,
     out_dir: str,
     warnings: list,
-) -> list:
-    """Export Tomba's 17-bone rigged model with real 30fps ANMP clips from MAIN.EXE."""
+) -> dict:
+    """Export Tomba's 17-bone rigged base GLB plus the full 1,152-pose / 239-clip ANMP bank."""
     exe_path = os.path.join(os.path.dirname(cd_dir), "MAIN.EXE")
     dat_path = os.path.join(cd_dir, "TOMBA2.DAT")
     if not (common_vram and os.path.isfile(exe_path) and os.path.isfile(dat_path)):
         warnings.append("tomba_rigged: missing MAIN.EXE, TOMBA2.DAT, or common VRAM")
-        return []
+        return {}
 
     with open(dat_path, "rb") as f:
         t0, t1 = chunks[0]["trail_ranges"][0]
@@ -211,73 +211,88 @@ def extract_tomba_rigged(
     bank = sequences.tomba_bank([("MAIN.EXE", exe_bytes)], anmp, resource_id=4)
     if bank is None:
         warnings.append("tomba_rigged: could not resolve Tomba animation bank from MAIN.EXE")
-        return []
+        return {}
 
-    frames_by_id = {fr.index: fr for fr in anmp.frames}
     tomba_dir = os.path.join(out_dir, "shared", "tomba")
     os.makedirs(tomba_dir, exist_ok=True)
 
-    # Verified MAIN.EXE animation clip IDs (D_800A454C + f_UpdateTombaDefaultGroundAction / JumpAction)
-    clip_ids = {
-        "idle": 0x02,
-        "walk": 0x04,
-        "trot": 0x06,
-        "run": 0x08,
-        "jump": 0x14,
-        "fall": 0x15,
-        "skid": 0x6E,
-    }
     # Tomba's 17-bone skeleton table in MAIN.EXE (RAM 0x800A3FA8, file offset 0x947A8)
     tomba_bones = skeleton_tree.read_table(exe_bytes, skeleton_tree.exe_offset(0x800A3FA8), 17)
     skip = set(range(len(tomba_bones), len(md.get("groups") or [])))
-    exported = []
 
-    for cname, cid in clip_ids.items():
-        try:
-            clip = bank.clips[cid]
-            clip_scales = sequences.scale_states(clip, frames_by_id)
-            baked = []
-            for tick in range(max(1, clip.duration)):
-                row, nxt, amount = clip.sample(tick)
-                first = frames_by_id[clip.steps[row].pose]
-                second = frames_by_id[clip.steps[nxt].pose] if nxt is not None else None
-                rotations, root, _ = anmp_parser.blend(first, second, amount)
-                scales = clip_scales[row]
-                baked.append(
-                    anmp_parser.Frame(
-                        index=tick,
-                        offset=first.offset,
-                        tag=first.tag,
-                        limbs=[tuple(v / math.tau * 4096 for v in r) for r in rotations],
-                        root=tuple(int(round(v)) & 0xFFF for v in root),
-                        scales=[tuple(v * 4096 for v in s) for s in scales],
-                    )
-                )
-            out_path = os.path.join(tomba_dir, f"tomba_{cname}.glb")
-            gltf_doc, bin_data = gltf_export.build(
-                md,
-                common_vram,
-                groups=md["groups"],
-                bones=tomba_bones,
-                frames=baked,
-                fps=30,
-                name=f"tomba_{cname}",
-                skip=skip,
-                flat_bones=False,
-            )
-            _inject_identity_inverse_bind_matrices(gltf_doc, bin_data)
-            gltf_export._write_glb(out_path, gltf_doc, bin_data)
-            exported.append({
-                "name": cname,
-                "clip_id": cid,
-                "frames": len(baked),
-                "fps": 30,
-                "glb": os.path.relpath(out_path, out_dir),
-            })
-        except Exception as e:
-            warnings.append(f"tomba_rigged {cname} (0x{cid:02x}): {e}")
+    # 1. Single clean rigged base GLB (mesh + 17-joint skeleton + explicit identity IBMs)
+    glb_path = os.path.join(tomba_dir, "tomba.glb")
+    gltf_doc, bin_data = gltf_export.build(
+        md,
+        common_vram,
+        groups=md["groups"],
+        bones=tomba_bones,
+        frames=None,
+        fps=30,
+        name="tomba",
+        skip=skip,
+        flat_bones=False,
+    )
+    _inject_identity_inverse_bind_matrices(gltf_doc, bin_data)
+    gltf_export._write_glb(glb_path, gltf_doc, bin_data)
 
-    return exported
+    # Remove legacy per-clip baked GLBs if present
+    for old_name in ("idle", "walk", "trot", "run", "jump", "fall", "skid"):
+        old_p = os.path.join(tomba_dir, f"tomba_{old_name}.glb")
+        if os.path.isfile(old_p):
+            os.remove(old_p)
+
+    # 2. Complete ANMP pose table (1,152 poses) + all 239 MAIN.EXE sequence clips
+    poses_out = []
+    for fr in anmp.frames:
+        # Signed 12-bit root translation when bit 7 is set (anmp_parser stores raw 0..4095 or signed)
+        root_val = None
+        if fr.root:
+            tx, ty, tz = fr.translation()
+            root_val = [int(tx), int(ty), int(tz)]
+        scales_val = None
+        if fr.scales:
+            scales_val = [[int(sx), int(sy), int(sz)] for sx, sy, sz in fr.scales]
+        poses_out.append({
+            "tag": int(fr.tag),
+            "limbs": [[int(rx), int(ry), int(rz)] for rx, ry, rz in fr.limbs],
+            "root": root_val,
+            "scales": scales_val,
+        })
+
+    clips_out = []
+    for clip in bank.clips:
+        clips_out.append({
+            "id": int(clip.id),
+            "loop_start": int(clip.loop_start) if clip.loop_start is not None else None,
+            "steps": [
+                [int(st.pose), int(st.payload2), int(st.payload4), int(st.flags)]
+                for st in clip.steps
+            ],
+        })
+
+    anims_path = os.path.join(tomba_dir, "tomba_anims.json")
+    with open(anims_path, "w", encoding="utf-8") as af:
+        json.dump(
+            {
+                "bone_count": len(tomba_bones),
+                "bones": [[int(p), int(x), int(y), int(z)] for p, x, y, z in tomba_bones],
+                "pose_count": len(poses_out),
+                "clip_count": len(clips_out),
+                "poses": poses_out,
+                "clips": clips_out,
+            },
+            af,
+            separators=(",", ":"),
+        )
+
+    return {
+        "glb": os.path.relpath(glb_path, out_dir),
+        "anims_json": os.path.relpath(anims_path, out_dir),
+        "bone_count": len(tomba_bones),
+        "pose_count": len(poses_out),
+        "clip_count": len(clips_out),
+    }
 
 
 def extract_sfx(cd_dir: str, out_dir: str, warnings: list) -> list:
@@ -551,7 +566,11 @@ def main():
     common_vram = build_area_vram(img_path, chunks, 1, None)
 
     tomba_rigged_out = extract_tomba_rigged(cd_dir, chunks, common_vram, out_dir, warnings)
-    print(f"[TOMBA] exported {len(tomba_rigged_out)} rigged animation GLBs", flush=True)
+    print(
+        f"[TOMBA] exported base GLB + {tomba_rigged_out.get('pose_count', 0)} poses / "
+        f"{tomba_rigged_out.get('clip_count', 0)} clips",
+        flush=True,
+    )
     if args.tomba_only:
         if warnings:
             print("Warnings:", warnings)
@@ -686,7 +705,7 @@ def main():
         "sprite_pngs": sum(s["count"] for a in areas_manifest for s in a["sprites"]),
         "area_models_glb": sum(len(a["models"]) for a in areas_manifest),
         "shared_models_glb": len(shared_models),
-        "tomba_rigged_glb": len(tomba_rigged_out),
+        "tomba_rigged_clips": tomba_rigged_out.get("clip_count", 0),
         "animations_json": sum(len(a["animations"]) for a in areas_manifest),
         "warnings": len(warnings),
     }

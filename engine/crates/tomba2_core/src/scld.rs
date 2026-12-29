@@ -1015,6 +1015,681 @@ impl ScldSolver {
             hit,
         })
     }
+
+    /// Exact port of `f_ApplyAreaPlaneDirectionToActor` (`0x80049760`).
+    ///
+    /// Returns `(dir_x, dir_z, plane_yaw_4096)` where `dir_x = rcos(ang) >> 4`,
+    /// `dir_z = rsin(ang) >> 4`, and `plane_yaw_4096 = (-ang) & 0xFFF`.
+    pub fn apply_area_plane_direction(&self) -> (i16, i16, u16) {
+        let ang = ps1_ratan2(
+            (self.desc.z1 as i32) - (self.desc.z0 as i32),
+            (self.desc.x1 as i32) - (self.desc.x0 as i32),
+        ) & 0x0FFF;
+        let dir_x = (ps1_rcos(ang) >> 4) as i16;
+        let dir_z = (ps1_rsin(ang) >> 4) as i16;
+        let yaw = ((-ang) & 0x0FFF) as u16;
+        (dir_x, dir_z, yaw)
+    }
+
+    /// Exact port of `f_ApplyTerrainProfileOrientationToActor` (`0x80049674`).
+    ///
+    /// Converts the 3-byte terrain profile tangent vector `p = [x, y, z]` (`D_1F8001E8`)
+    /// into actor movement vector `(dir_x, dir_y, dir_z)`, plane yaw, and slope pitch.
+    pub fn apply_terrain_profile_orientation(normal: [i8; 3]) -> (i16, i16, i16, u16, i16) {
+        let x = normal[0] as i32;
+        let y = normal[1] as i32;
+        let z = normal[2] as i32;
+        let yaw = ((-ps1_ratan2(z, x)) & 0x0FFF) as u16;
+        let horiz = ((x * x + z * z) as f64).sqrt().floor() as i32;
+        let slope_pitch = ps1_ratan2(y, horiz);
+        ((x << 2) as i16, (y << 2) as i16, (z << 2) as i16, yaw, slope_pitch)
+    }
+
+    /// Exact port of `f_ProjectTerrainProbeOntoAreaPlane` (`0x8004798c`) +
+    /// `f_FindTerrainCellForActorProbe` (`0x800498c8`).
+    pub fn find_terrain_cell_for_probe(
+        &mut self,
+        scld: &ScldFile,
+        mut plane_idx: u8,
+        mut x: i16,
+        y: i16,
+        mut z: i16,
+    ) -> Option<(u8, i16, i16, ResolvedCell)> {
+        for _ in 0..8 {
+            if plane_idx == 0 {
+                return None;
+            }
+            if plane_idx != self.desc.active_plane {
+                if !self.load_plane_descriptor(scld, plane_idx) {
+                    return None;
+                }
+            }
+            let out_of_bounds = if self.desc.span_x >= self.desc.span_z {
+                (x.wrapping_sub(self.desc.min_x) as u16) > self.desc.span_x
+            } else {
+                (z.wrapping_sub(self.desc.min_z) as u16) > self.desc.span_z
+            };
+            if out_of_bounds {
+                self.transition_or_clamp_endpoint(scld, &mut plane_idx, &mut x, &mut z, true);
+            }
+            if self.desc.span_x >= self.desc.span_z {
+                let max_x = self.desc.min_x.wrapping_add(self.desc.span_x as i16);
+                if x < self.desc.min_x {
+                    x = self.desc.min_x;
+                } else if x > max_x {
+                    x = max_x;
+                }
+                let dx = (x as i32) - (self.desc.x0 as i32);
+                z = (self.desc.z0 as i32 + ((dx * (self.desc.gradient_2_14 as i32)) >> 14)) as i16;
+            } else {
+                let max_z = self.desc.min_z.wrapping_add(self.desc.span_z as i16);
+                if z < self.desc.min_z {
+                    z = self.desc.min_z;
+                } else if z > max_z {
+                    z = max_z;
+                }
+                let dz = (z as i32) - (self.desc.z0 as i32);
+                x = (self.desc.x0 as i32 + ((dz * (self.desc.gradient_2_14 as i32)) >> 14)) as i16;
+            }
+
+            let plane = scld.get_1based(plane_idx)?;
+            let cell = self.find_collision_cell(plane, &mut x, y, &mut z)?;
+            if cell.is_redirect() {
+                plane_idx = cell.redirect_target_plane();
+                continue;
+            }
+            return Some((plane_idx, x, z, cell));
+        }
+        None
+    }
+
+    /// Exact port of `f_ProbeActorTerrainAtOffset` (`0x800455c0`) +
+    /// `f_ResolveTerrainProbeVerticalContact` (`0x80045724`) +
+    /// `f_EvaluateTerrainVerticalSurface` (`0x80045810`).
+    ///
+    /// Probes at `(actor_x + (rcos(ang)*fwd)>>12, actor_y + dy, actor_z + (-rsin(ang)*fwd)>>12)`.
+    pub fn probe_actor_terrain_at_offset(
+        &mut self,
+        scld: &ScldFile,
+        plane_idx: u8,
+        actor_x: i16,
+        actor_y: i16,
+        actor_z: i16,
+        fwd_offset: i16,
+        dy: i16,
+        ang_4096: i16,
+    ) -> GroundProbeResult {
+        let off_z = ((-ps1_rsin(ang_4096)) * (fwd_offset as i32)) >> 12;
+        let off_x = (ps1_rcos(ang_4096) * (fwd_offset as i32)) >> 12;
+        let probe_x = actor_x.wrapping_add(off_x as i16);
+        let probe_y = actor_y.wrapping_add(dy);
+        let probe_z = actor_z.wrapping_add(off_z as i16);
+
+        let Some((p_idx, mut px, mut pz, cell)) =
+            self.find_terrain_cell_for_probe(scld, plane_idx, probe_x, probe_y, probe_z)
+        else {
+            return GroundProbeResult::miss(plane_idx);
+        };
+
+        let Some(plane) = scld.get_1based(p_idx) else {
+            return GroundProbeResult::miss(p_idx);
+        };
+
+        let (cell_s, k) = project_probe_within_cell(
+            cell.flags(),
+            cell.profile(),
+            self.desc.min_x,
+            self.desc.min_z,
+            &mut px,
+            &mut pz,
+        );
+
+        let start = cell.first_surface();
+        let end = (start + cell.surface_count()).min(plane.path.len());
+        let linear = (cell.flags() & cell_flags::LINEAR_PROFILE) != 0;
+
+        let mut first = true;
+        let mut last_floor_y: i16 = 0;
+
+        for surf in &plane.path[start..end] {
+            if (surf.kind & surface_kind::FLOOR) == 0 {
+                continue;
+            }
+            let floor_y = if linear {
+                (surf.pos as i32 + (((surf.elevation as i32) * (cell_s as i32)) >> 6)) as i16
+            } else {
+                let denom = (k ^ 0x3F) as i32;
+                if denom == 0 {
+                    surf.pos
+                } else {
+                    (surf.pos as i32
+                        + ((surf.elevation as i32) * ((cell_s as i32) - (k as i32))) / denom)
+                        as i16
+                }
+            };
+
+            let normal = plane.surface_normal(surf.normal);
+            if (probe_y as i32) > (floor_y as i32) + 0x80 {
+                if first {
+                    let delta_y = floor_y.wrapping_sub(probe_y);
+                    let code = match surf.kind & 0x0F00 {
+                        0x0100 | 0x0600 | 0x0700 => 2,
+                        _ => 1,
+                    };
+                    return GroundProbeResult {
+                        hit_code: code,
+                        plane_index: p_idx,
+                        delta_y: if code == 1 { delta_y } else { 0 },
+                        floor_y,
+                        surface_kind: surf.kind,
+                        junction_flags: cell.junction_flags,
+                        normal,
+                    };
+                }
+                return GroundProbeResult {
+                    hit_code: 0,
+                    plane_index: p_idx,
+                    delta_y: 0,
+                    floor_y: last_floor_y,
+                    surface_kind: 0,
+                    junction_flags: cell.junction_flags,
+                    normal,
+                };
+            }
+            if probe_y >= floor_y {
+                let delta_y = floor_y.wrapping_sub(probe_y);
+                let code = match surf.kind & 0x0F00 {
+                    0x0100 | 0x0600 | 0x0700 => 2,
+                    _ => 1,
+                };
+                return GroundProbeResult {
+                    hit_code: code,
+                    plane_index: p_idx,
+                    delta_y: if code == 1 { delta_y } else { 0 },
+                    floor_y,
+                    surface_kind: surf.kind,
+                    junction_flags: cell.junction_flags,
+                    normal,
+                };
+            }
+            last_floor_y = floor_y;
+            first = false;
+        }
+
+        GroundProbeResult {
+            hit_code: 0,
+            plane_index: p_idx,
+            delta_y: 0,
+            floor_y: last_floor_y,
+            surface_kind: 0,
+            junction_flags: cell.junction_flags,
+            normal: [0, 0, 0],
+        }
+    }
+
+    /// Exact port of `func_80049418` + `func_80049800` + `func_800459D0` (overhead ceiling contact).
+    pub fn probe_overhead_at_offset(
+        &mut self,
+        scld: &ScldFile,
+        plane_idx: u8,
+        actor_x: i16,
+        actor_y: i16,
+        actor_z: i16,
+        fwd_offset: i16,
+        dy: i16,
+        ang_4096: i16,
+    ) -> OverheadProbeResult {
+        let off_z = ((-ps1_rsin(ang_4096)) * (fwd_offset as i32)) >> 12;
+        let off_x = (ps1_rcos(ang_4096) * (fwd_offset as i32)) >> 12;
+        let probe_x = actor_x.wrapping_add(off_x as i16);
+        let probe_y = actor_y.wrapping_add(dy);
+        let probe_z = actor_z.wrapping_add(off_z as i16);
+
+        let Some((p_idx, mut px, mut pz, cell)) =
+            self.find_terrain_cell_for_probe(scld, plane_idx, probe_x, probe_y, probe_z)
+        else {
+            return OverheadProbeResult::default();
+        };
+        let Some(plane) = scld.get_1based(p_idx) else {
+            return OverheadProbeResult::default();
+        };
+
+        let (cell_s, k) = project_probe_within_cell(
+            cell.flags(),
+            cell.profile(),
+            self.desc.min_x,
+            self.desc.min_z,
+            &mut px,
+            &mut pz,
+        );
+
+        let start = cell.first_surface();
+        let end = (start + cell.surface_count()).min(plane.path.len());
+        let linear = (cell.flags() & cell_flags::LINEAR_PROFILE) != 0;
+
+        for surf in &plane.path[start..end] {
+            if (surf.kind & surface_kind::CEILING) == 0 {
+                continue;
+            }
+            let (lo, hi) = if surf.elevation > 0 {
+                (surf.pos as i32, surf.pos as i32 + surf.elevation as i32)
+            } else {
+                (surf.pos as i32 + surf.elevation as i32, surf.pos as i32)
+            };
+            let y = probe_y as i32;
+            if y > hi {
+                return OverheadProbeResult::default();
+            }
+            if y >= lo - 0x80 {
+                let v = if linear {
+                    (surf.pos as i32 + (((surf.elevation as i32) * (cell_s as i32)) >> 6)) as i16
+                } else {
+                    let denom = (k ^ 0x3F) as i32;
+                    if denom == 0 {
+                        surf.pos
+                    } else {
+                        (surf.pos as i32
+                            + ((surf.elevation as i32) * ((cell_s as i32) - (k as i32))) / denom)
+                            as i16
+                    }
+                };
+                if v < probe_y {
+                    return OverheadProbeResult::default();
+                }
+                let hit_code = if (surf.kind & 0x0F00) == 0x0100 { 2 } else { 1 };
+                return OverheadProbeResult {
+                    hit_code,
+                    delta_y: if hit_code == 1 { v.wrapping_sub(probe_y) } else { 0 },
+                    surface_kind: surf.kind,
+                };
+            }
+        }
+        OverheadProbeResult::default()
+    }
+
+    /// Exact port of `f_ResolveActorRadialTerrainContact` (`0x80045cac`) +
+    /// `f_ResolveTerrainProbeHorizontalSurfaceBySideMask` (`0x8004602c`) +
+    /// `f_EvaluateTerrainHorizontalSurface` (`0x800462e4`).
+    ///
+    /// Tests walls at `+rad` (forward along `ang_4096`, `i=0`) and `-rad` (backward, `i=1`)
+    /// at height `actor_y + dy`, pushing `(actor_x, actor_z)` out of any solid wall.
+    pub fn resolve_actor_radial_terrain_contact(
+        &mut self,
+        scld: &ScldFile,
+        mut plane_idx: u8,
+        actor_x: &mut i16,
+        actor_y: i16,
+        actor_z: &mut i16,
+        rad: i16,
+        dy: i16,
+        ang_4096: i16,
+    ) -> WallContactResult {
+        let n = ((-ps1_rsin(ang_4096)) * (rad as i32)) >> 12;
+        let tmp = (ps1_rcos(ang_4096) * (rad as i32)) >> 12;
+        let mut r2 = rad;
+        let mut dx = tmp as i16;
+        let mut dz = n as i16;
+        let nx = (-tmp) as i16;
+        let ndz = (-n) as i16;
+        let probe_y = actor_y.wrapping_add(dy);
+
+        let mut i = 0;
+        let mut mask: u16 = 4;
+        let mut cont: i16 = 0;
+        let mut res: u16 = 0;
+        let mut cnt = 10;
+
+        loop {
+            let probe_x = actor_x.wrapping_add(dx);
+            let probe_z = actor_z.wrapping_add(dz);
+            let Some((p_idx, mut px, mut pz, cell)) =
+                self.find_terrain_cell_for_probe(scld, plane_idx, probe_x, probe_y, probe_z)
+            else {
+                return WallContactResult {
+                    hit_forward: false,
+                    any_hit: false,
+                    plane_index: plane_idx,
+                };
+            };
+            plane_idx = p_idx;
+
+            let t = -ps1_ratan2(
+                (self.desc.z1 as i32) - (self.desc.z0 as i32),
+                (self.desc.x1 as i32) - (self.desc.x0 as i32),
+            );
+            if cont == 0 {
+                if i == 0 {
+                    let t2 = (t.wrapping_sub(ang_4096).wrapping_add(0x400)) & 0x0FFF;
+                    let mut m_ang = t2;
+                    if r2 < 0 {
+                        r2 = -r2;
+                        m_ang = (t2 + 0x800) & 0x0FFF;
+                    }
+                    mask = if m_ang >= 0x800 { 8 } else { 4 };
+                } else {
+                    mask = if mask == 4 { 8 } else { 4 };
+                }
+            }
+
+            let eval = self.resolve_horizontal_surface_by_side_mask(
+                scld,
+                plane_idx,
+                &cell,
+                &mut px,
+                probe_y,
+                &mut pz,
+                mask,
+                cont,
+            );
+
+            if let Some((ret_mask, out_c2, out_c6)) = eval {
+                res = ret_mask & 0x7FFF;
+                let base_x = px & !0x3F;
+                let base_z = pz & !0x3F;
+                *actor_x = base_x.wrapping_add(out_c2);
+                *actor_z = base_z.wrapping_add(out_c6);
+
+                if (ret_mask & 0x8000) != 0 {
+                    cont = 1;
+                    cnt -= 1;
+                } else {
+                    cont = 0;
+                }
+
+                if cont != 0 {
+                    *actor_x = actor_x.wrapping_sub(dx);
+                    *actor_z = actor_z.wrapping_sub(dz);
+                    let mut ndx = ((ps1_rcos(ang_4096) * (r2 as i32)) >> 12) as i16;
+                    let mut ndz2 = (((-ps1_rsin(ang_4096)) * (r2 as i32)) >> 12) as i16;
+                    ndx = if ndx > 0 { ndx - 1 } else { ndx + 1 };
+                    ndz2 = if ndz2 > 0 { ndz2 - 1 } else { ndz2 + 1 };
+                    if i != 0 {
+                        ndx = -ndx;
+                        ndz2 = -ndz2;
+                    }
+                    dx = ndx;
+                    dz = ndz2;
+                } else {
+                    let sdx = if dx > 0 { dx - 1 } else { dx + 1 };
+                    let sdz = if dz > 0 { dz - 1 } else { dz + 1 };
+                    *actor_x = actor_x.wrapping_sub(sdx);
+                    *actor_z = actor_z.wrapping_sub(sdz);
+                }
+            } else {
+                cont = 0;
+                dx = nx;
+                dz = ndz;
+            }
+
+            if cnt != 0 && cont != 0 {
+                continue;
+            }
+            if res != 0 {
+                return WallContactResult {
+                    hit_forward: i == 0,
+                    any_hit: true,
+                    plane_index: plane_idx,
+                };
+            }
+            i += 1;
+            if i >= 2 {
+                break;
+            }
+        }
+
+        WallContactResult {
+            hit_forward: false,
+            any_hit: false,
+            plane_index: plane_idx,
+        }
+    }
+
+    /// Exact port of `f_ResolveTerrainProbeHorizontalSurfaceBySideMask` (`0x8004602c`)
+    /// and `f_EvaluateTerrainHorizontalSurface` (`0x800462e4`) for `step == 0`.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_horizontal_surface_by_side_mask(
+        &self,
+        scld: &ScldFile,
+        plane_idx: u8,
+        cell: &ResolvedCell,
+        px: &mut i16,
+        probe_y: i16,
+        pz: &mut i16,
+        mut mask: u16,
+        cont: i16,
+    ) -> Option<(u16, i16, i16)> {
+        let plane = scld.get_1based(plane_idx)?;
+        let (cell_s, k) = project_probe_within_cell(
+            cell.flags(),
+            cell.profile(),
+            self.desc.min_x,
+            self.desc.min_z,
+            px,
+            pz,
+        );
+        let flags = cell.flags();
+        let w = ((cell.profile() >> 8) & 0xFF) as i16;
+        let linear = (flags & cell_flags::LINEAR_PROFILE) != 0;
+
+        let start = cell.first_surface();
+        let end = (start + cell.surface_count()).min(plane.path.len());
+
+        let mut hit = false;
+        let mut out_c2: i16 = cell_s;
+        let mut out_c6: i16 = 0;
+
+        for surf in &plane.path[start..end] {
+            let sk = surf.kind;
+            if (sk & mask) == 0 {
+                continue;
+            }
+            let (lo, hi) = if surf.elevation <= 0 {
+                (surf.pos.wrapping_add(surf.elevation), surf.pos)
+            } else {
+                (surf.pos, surf.pos.wrapping_add(surf.elevation))
+            };
+
+            let eval_res: i32 = if (sk & 0x80) == 0 {
+                // Vertical wall edge
+                if probe_y > hi {
+                    0
+                } else if probe_y < lo {
+                    -1
+                } else if (sk & 0x20) == 0 {
+                    if (sk & 0x40) == 0 {
+                        if !linear {
+                            out_c2 = k;
+                            out_c6 = 0;
+                        } else {
+                            out_c2 = 0;
+                            out_c6 = k;
+                        }
+                    } else {
+                        out_c2 = 0x3F;
+                        out_c6 = w;
+                    }
+                    1
+                } else {
+                    if (sk & 0x40) == 0 {
+                        if !linear {
+                            out_c2 = k.wrapping_sub(1);
+                            out_c6 = if w == 0 { 0 } else { -1 };
+                        } else {
+                            out_c2 = -1;
+                            out_c6 = k.wrapping_sub(1);
+                        }
+                    } else {
+                        out_c2 = 0x40;
+                        out_c6 = w.wrapping_add(1);
+                    }
+                    2
+                }
+            } else {
+                // Sloped wall (`kind & 0x80`)
+                if probe_y > hi {
+                    0
+                } else if probe_y < lo {
+                    -1
+                } else {
+                    let surf_y = if !linear {
+                        let denom = (k ^ 0x3F) as i32;
+                        if denom == 0 {
+                            surf.pos
+                        } else {
+                            (surf.pos as i32
+                                + ((surf.elevation as i32) * ((cell_s as i32) - (k as i32))) / denom)
+                                as i16
+                        }
+                    } else {
+                        (surf.pos as i32 + (((surf.elevation as i32) * (cell_s as i32)) >> 6)) as i16
+                    };
+
+                    let outside = if (sk & 0x40) == 0 {
+                        probe_y < surf_y
+                    } else {
+                        probe_y > surf_y
+                    };
+                    if outside && cont == 0 {
+                        0
+                    } else if surf.elevation == 0 {
+                        0
+                    } else {
+                        let c4 = (probe_y as i32) - (surf.pos as i32);
+                        if linear {
+                            let c2 = ((c4 << 6) / (surf.elevation as i32)) as i16;
+                            out_c2 = c2;
+                            out_c6 = (k as i32
+                                + ((((w as i32) - (k as i32)) * (c2 as i32)) >> 6))
+                                as i16;
+                        } else {
+                            let denom = (k ^ 0x3F) as i32;
+                            if denom != 0 {
+                                let c2 = (k as i32 + (c4 * denom) / (surf.elevation as i32)) as i16;
+                                out_c2 = c2;
+                                out_c6 = (((w as i32) * (c2 as i32)) / denom) as i16;
+                            }
+                        }
+                        1
+                    }
+                }
+            };
+
+            match eval_res {
+                0 => return None,
+                2 => {
+                    mask |= 0x8000;
+                    hit = true;
+                    break;
+                }
+                1 => {
+                    hit = true;
+                    break;
+                }
+                _ => continue,
+            }
+        }
+
+        if !hit {
+            return None;
+        }
+
+        if (flags & cell_flags::TRANSPOSE) != 0 {
+            std::mem::swap(&mut out_c2, &mut out_c6);
+        }
+        if (flags & cell_flags::MIRROR_Z) != 0 {
+            out_c6 = 0x3F - out_c6;
+        }
+        if (flags & cell_flags::MIRROR_X) != 0 {
+            out_c2 = 0x3F - out_c2;
+        }
+
+        Some((mask, out_c2, out_c6))
+    }
+}
+
+/// Output of `ScldSolver::probe_actor_terrain_at_offset` (`f_ProbeActorTerrainAtOffset`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GroundProbeResult {
+    /// `0` = no floor contact, `1` = solid floor contact, `2` = special/hazard surface (`0x100/0x600/0x700`)
+    pub hit_code: u8,
+    pub plane_index: u8,
+    /// `D_1F8001C4`: signed vertical adjustment to add to `actor.pos_y` (`floor_y - probe_y`).
+    pub delta_y: i16,
+    /// `D_1F8001A4`: evaluated floor surface Y coordinate.
+    pub floor_y: i16,
+    /// `D_1F8001A6`: surface kind bitfield.
+    pub surface_kind: u16,
+    /// `D_1F8001A8`: junction cell flags (`0xC000` if junction).
+    pub junction_flags: u16,
+    /// `D_1F8001E8`: 3-byte terrain profile tangent vector from `plane.tail`.
+    pub normal: [i8; 3],
+}
+
+impl GroundProbeResult {
+    fn miss(plane_index: u8) -> Self {
+        Self {
+            plane_index,
+            ..Default::default()
+        }
+    }
+}
+
+/// Output of `ScldSolver::probe_overhead_at_offset` (`func_80049418`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OverheadProbeResult {
+    pub hit_code: u8,
+    pub delta_y: i16,
+    pub surface_kind: u16,
+}
+
+/// Output of `ScldSolver::resolve_actor_radial_terrain_contact` (`f_ResolveActorRadialTerrainContact`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WallContactResult {
+    /// True if the forward probe (`i == 0`) hit a wall (sets `t[0x60]=1, t[0x5F]=facing+4`).
+    pub hit_forward: bool,
+    /// True if either forward or backward probe pushed out of a wall (`D_1F800258 = 1`).
+    pub any_hit: bool,
+    pub plane_index: u8,
+}
+
+/// Psy-Q `libgte::rsin` (`0x1000` = 2π, `4096` = 1.0).
+#[inline]
+pub fn ps1_rsin(ang: i16) -> i32 {
+    let rad = ((ang & 0x0FFF) as f64) * (std::f64::consts::TAU / 4096.0);
+    (rad.sin() * 4096.0).round() as i32
+}
+
+/// Psy-Q `libgte::rcos` (`0x1000` = 2π, `4096` = 1.0).
+#[inline]
+pub fn ps1_rcos(ang: i16) -> i32 {
+    let rad = ((ang & 0x0FFF) as f64) * (std::f64::consts::TAU / 4096.0);
+    (rad.cos() * 4096.0).round() as i32
+}
+
+/// Psy-Q `libgte::ratan2(y, x)` returning signed 12-bit angle (`0x1000` = 2π).
+#[inline]
+pub fn ps1_ratan2(y: i32, x: i32) -> i16 {
+    if x == 0 && y == 0 {
+        return 0;
+    }
+    let rad = (y as f64).atan2(x as f64);
+    (rad * (4096.0 / std::f64::consts::TAU)).round() as i16
+}
+
+/// Exact port of `f_StepWrappedAngleToward` (`0x800776f8`).
+#[inline]
+pub fn ps1_step_wrapped_angle_toward(target: i16, current: i16, step: i16) -> i16 {
+    let mut diff = (target.wrapping_sub(current)) & 0x0FFF;
+    if diff >= 0x800 {
+        diff -= 0x1000;
+    }
+    if diff.abs() <= step {
+        target & 0x0FFF
+    } else if diff > 0 {
+        (current.wrapping_add(step)) & 0x0FFF
+    } else {
+        (current.wrapping_sub(step)) & 0x0FFF
+    }
 }
 
 #[cfg(test)]

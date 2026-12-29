@@ -79,7 +79,8 @@ impl RailCamera {
     /// Snaps immediately to Tomba's initial spawn position & plane angle.
     pub fn snap_to_player(&mut self, player: &TombaPlayer) {
         self.focus_x = player.actor.pos_x;
-        self.focus_y = Fx16_16::from_int(player.actor.pos_y.int_part().saturating_sub(110));
+        // `actor.pos_y` already sits at Tomba's torso origin (140 units above feet)
+        self.focus_y = player.actor.pos_y;
         self.focus_z = player.actor.pos_z;
         self.prev_focus_x = self.focus_x;
         self.prev_focus_y = self.focus_y;
@@ -95,12 +96,13 @@ impl RailCamera {
         self.prev_focus_z = self.focus_z;
         self.prev_plane_angle_rad = self.plane_angle_rad;
 
-        // Lead slightly in Tomba's facing direction along the rail
-        let lead_x = (player.dir_x as i32 * player.facing_sign as i32 * 140) >> 8;
-        let lead_z = (player.dir_z as i32 * player.facing_sign as i32 * 140) >> 8;
+        // Lead slightly in Tomba's facing direction along the rail (`facing == 0` is +plane)
+        let facing_sign: i32 = if player.facing == 0 { 1 } else { -1 };
+        let lead_x = (player.dir_x as i32 * facing_sign * 140) >> 8;
+        let lead_z = (player.dir_z as i32 * facing_sign * 140) >> 8;
 
         let target_x = Fx16_16::from_int(player.actor.pos_x.int_part().saturating_add(lead_x as i16));
-        let target_y = Fx16_16::from_int(player.actor.pos_y.int_part().saturating_sub(110));
+        let target_y = player.actor.pos_y;
         let target_z = Fx16_16::from_int(player.actor.pos_z.int_part().saturating_add(lead_z as i16));
 
         self.focus_x = approach_axis(self.focus_x, target_x, CAM_MAX_DELTA_H);

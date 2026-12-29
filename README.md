@@ -21,8 +21,12 @@ Base limpia de ingeniería inversa para **Tomba! 2: The Evil Swine Return** (USA
 │   ├── MAIN.c               # Motor principal (MAIN.EXE @ 0x80010000)
 │   ├── overlays/            # 27 overlays (A00-A0L, CRD, DEMO, GAME, OPN, SOP)
 │   └── manifest.json        # Métricas exactas de cobertura por binario
+├── docs/
+│   └── ENGINE_ARCHITECTURE.md  # Radiografía real del motor y plano del sustituto en Bevy
 ├── scripts/
 │   ├── zword_decomp.py      # Pipeline completo de envoltura RAM + sweep Zword + export C
+│   ├── build_graph_db.py    # Construye el grafo SQLite (.zword/tomba2_graph.db) en ~2.7s
+│   ├── query_graph.py       # CLI de consultas (call graph, globales, offsets, FTS5, headers)
 │   ├── setup.py             # Extracción inicial del disco (.7z / ISO)
 │   └── extract_music.py     # Extracción de pistas CD-XA con jPSXdec
 ├── Tomba2Edit/              # (ignorado por git) Referencia comunitaria Python + símbolos

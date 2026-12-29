@@ -240,13 +240,14 @@ fn attach_and_update_tomba_animation(
         return;
     };
 
-    // Find AnimationPlayer anywhere in TombaVisualRoot's spawned glTF hierarchy
+    // Find ALL AnimationPlayer entities in TombaVisualRoot's spawned glTF hierarchy.
+    // Tomba's skeleton has two root joints (bone_0 upper body + bone_8 pelvis/legs),
+    // so bevy_gltf inserts an AnimationPlayer on each animated root node.
     let mut stack = vec![root_entity];
-    let mut found_anim_entity = None;
+    let mut anim_entities = Vec::new();
     while let Some(e) = stack.pop() {
         if anim_players.get(e).is_ok() {
-            found_anim_entity = Some(e);
-            break;
+            anim_entities.push(e);
         }
         if let Ok(ch) = children_q.get(e) {
             for &child in ch.iter() {
@@ -255,28 +256,33 @@ fn attach_and_update_tomba_animation(
         }
     }
 
-    let Some(anim_entity) = found_anim_entity else {
+    if anim_entities.is_empty() {
         return;
-    };
+    }
 
     if !lib.attached {
-        commands
-            .entity(anim_entity)
-            .insert(AnimationGraphHandle(lib.graph.clone()));
+        for &anim_entity in &anim_entities {
+            commands
+                .entity(anim_entity)
+                .insert(AnimationGraphHandle(lib.graph.clone()));
+        }
         lib.attached = true;
         lib.current = None;
     }
 
     let desired = player.0.anim;
     if lib.current != Some(desired) {
-        if let (Some(&node_idx), Ok(mut ap)) = (lib.nodes.get(&desired), anim_players.get_mut(anim_entity))
-        {
-            ap.stop_all();
-            let active = ap.play(node_idx);
-            match desired {
-                TombaAnim::Jump | TombaAnim::Skid => {}
-                _ => {
-                    active.repeat();
+        if let Some(&node_idx) = lib.nodes.get(&desired) {
+            for &anim_entity in &anim_entities {
+                if let Ok(mut ap) = anim_players.get_mut(anim_entity) {
+                    ap.stop_all();
+                    let active = ap.play(node_idx);
+                    match desired {
+                        TombaAnim::Jump | TombaAnim::Skid => {}
+                        _ => {
+                            active.repeat();
+                        }
+                    }
                 }
             }
             lib.current = Some(desired);

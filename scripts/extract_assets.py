@@ -144,6 +144,44 @@ def extract_fonts(cd_dir: str, out_dir: str, warnings: list) -> list:
     return exported
 
 
+def _inject_identity_inverse_bind_matrices(gltf_doc: dict, bin_data: bytearray) -> None:
+    """Ensure every glTF skin carries an explicit identity `inverseBindMatrices` accessor.
+
+    glTF 2.0 allows omitting `inverseBindMatrices` (defaulting to identity, which is exact
+    for Tomba's bone-local SMST vertex groups), but Bevy 0.15's `bevy_gltf` unwraps
+    `read_inverse_bind_matrices()` unconditionally.
+    """
+    skins = gltf_doc.get("skins") or []
+    if not skins:
+        return
+    for skin in skins:
+        if "inverseBindMatrices" in skin:
+            continue
+        joint_count = len(skin.get("joints") or [])
+        if joint_count == 0:
+            continue
+        while len(bin_data) % 4:
+            bin_data.append(0)
+        offset = len(bin_data)
+        payload = np.tile(np.eye(4, dtype="<f4"), (joint_count, 1, 1)).tobytes()
+        bin_data.extend(payload)
+        bv_idx = len(gltf_doc["bufferViews"])
+        gltf_doc["bufferViews"].append({
+            "buffer": 0,
+            "byteOffset": offset,
+            "byteLength": len(payload),
+        })
+        acc_idx = len(gltf_doc["accessors"])
+        gltf_doc["accessors"].append({
+            "bufferView": bv_idx,
+            "componentType": 5126,  # FLOAT
+            "count": joint_count,
+            "type": "MAT4",
+        })
+        skin["inverseBindMatrices"] = acc_idx
+    gltf_doc["buffers"][0]["byteLength"] = len(bin_data)
+
+
 def extract_tomba_rigged(
     cd_dir: str,
     chunks: list,
@@ -216,8 +254,7 @@ def extract_tomba_rigged(
                     )
                 )
             out_path = os.path.join(tomba_dir, f"tomba_{cname}.glb")
-            gltf_export.write_glb(
-                out_path,
+            gltf_doc, bin_data = gltf_export.build(
                 md,
                 common_vram,
                 groups=md["groups"],
@@ -228,6 +265,8 @@ def extract_tomba_rigged(
                 skip=skip,
                 flat_bones=False,
             )
+            _inject_identity_inverse_bind_matrices(gltf_doc, bin_data)
+            gltf_export._write_glb(out_path, gltf_doc, bin_data)
             exported.append({
                 "name": cname,
                 "clip_id": cid,
